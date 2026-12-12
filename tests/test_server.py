@@ -99,6 +99,10 @@ class TestFastMCPHttpGatewayCompatibility:
                     assert names == ["x_read_thread", "x_search"]
                     for tool in tools:
                         assert tool["annotations"]["readOnlyHint"] is True
+                    search_tool = next(t for t in tools if t["name"] == "x_search")
+                    sort_prop = search_tool["inputSchema"]["properties"]["sort"]
+                    assert sort_prop["default"] == "mixed"
+                    assert set(sort_prop["enum"]) == {"mixed", "top", "latest"}
 
         assert network_calls == []
 

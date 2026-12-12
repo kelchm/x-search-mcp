@@ -13,14 +13,16 @@ from x_search_mcp.config import (
     MAX_X_HANDLES,
     MIN_MAX_TURNS,
     MODEL_SPECS,
+    SORT_MODES,
     SUPPORTED_MODELS,
     DepthPreset,
+    SortMode,
 )
 from x_search_mcp.errors import ValidationError
 
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_STATUS_ID_RE = re.compile(r"^\d{1,25}$")
+_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_STATUS_ID_RE = re.compile(r"^[0-9]{1,25}$")
 _STATUS_HOSTS = frozenset(
     {
         "x.com",
@@ -179,7 +181,12 @@ def parse_post_url_or_id(post_url_or_id: str) -> ParsedPostRef:
             canonical_url=f"https://x.com/i/status/{raw}",
         )
 
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            f"Invalid post_url_or_id {raw!r}: malformed URL ({exc})."
+        ) from exc
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValidationError(
             f"Invalid post_url_or_id {raw!r}: provide a numeric status ID or an "
@@ -243,6 +250,14 @@ def resolve_depth_preset(depth: str) -> DepthPreset:
         valid = ", ".join(DEPTH_PRESETS.keys())
         raise ValidationError(f"Invalid depth {depth!r}: expected one of {valid}.")
     return DEPTH_PRESETS[depth]
+
+
+def validate_sort_mode(sort: str) -> SortMode:
+    """Validate search sort preference ('mixed', 'top', or 'latest')."""
+    if not isinstance(sort, str) or sort not in SORT_MODES:
+        valid = ", ".join(SORT_MODES)
+        raise ValidationError(f"Invalid sort {sort!r}: expected one of {valid}.")
+    return sort  # type: ignore[return-value]
 
 
 def resolve_model_config(

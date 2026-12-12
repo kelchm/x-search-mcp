@@ -184,6 +184,7 @@ class TestSearchCLI:
         async def fake_x_search(self, **kwargs):  # type: ignore[no-untyped-def]
             assert kwargs["query"] == "fastmcp 4"
             assert kwargs["depth"] == "quick"
+            assert kwargs["sort"] == "top"
             assert kwargs["allowed_x_handles"] == ["@alice", "@bob"]
             assert kwargs["from_date"] == "2026-05-01"
             assert kwargs["to_date"] == "2026-05-02"
@@ -219,6 +220,8 @@ class TestSearchCLI:
                 "fastmcp 4",
                 "--depth",
                 "quick",
+                "--sort",
+                "top",
                 "--from",
                 "2026-05-01",
                 "--to",
@@ -242,6 +245,8 @@ class TestSearchCLI:
                 "fastmcp 4",
                 "--depth",
                 "quick",
+                "--sort",
+                "top",
                 "--from",
                 "2026-05-01",
                 "--to",

@@ -23,6 +23,7 @@ from x_search_mcp.auth import (
 from x_search_mcp.client import XAIResponsesClient
 from x_search_mcp.config import (
     DEPTH_PRESETS,
+    SORT_MODES,
     SUPPORTED_MODELS,
     get_refresh_token_seed,
     get_token_cache_path,
@@ -411,6 +412,7 @@ async def _run_search(args: argparse.Namespace) -> int:
     result = await client.x_search(
         query=args.query,
         depth=args.depth,
+        sort=args.sort,
         allowed_x_handles=args.allow,
         excluded_x_handles=args.exclude,
         from_date=args.from_date,
@@ -572,6 +574,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=tuple(DEPTH_PRESETS.keys()),
         default="standard",
         help="Search depth preset (default: standard).",
+    )
+    p_search.add_argument(
+        "--sort",
+        choices=SORT_MODES,
+        default="mixed",
+        help="Search sort preference: mixed (Top + Latest), top, or latest (default: mixed).",
     )
     p_search.add_argument(
         "--from",

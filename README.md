@@ -124,6 +124,7 @@ Search public X posts via xAI's Responses API `x_search` tool.
 | --- | --- | --- | --- |
 | `query` | `string` | required | Non-empty search query or question. |
 | `depth` | `"quick" \| "standard" \| "deep"` | `"standard"` | `quick`: `grok-4.3` / `low` / 2 turns; `standard`: `grok-4.3` / `medium` / 4 turns; `deep`: `grok-4.7` / `high` / 6 turns. |
+| `sort` | `"mixed" \| "top" \| "latest"` | `"mixed"` | Steers `x_keyword_search` mode: `mixed` combines `Top` + `Latest` to avoid recency-only bias on high-volume topics; `top` favors high-engagement posts; `latest` favors chronological updates. |
 | `allowed_x_handles` | `list[str] \| null` | `null` | Up to 20 handles (leading `@` stripped). Mutually exclusive with `excluded_x_handles`. |
 | `excluded_x_handles` | `list[str] \| null` | `null` | Up to 20 handles (leading `@` stripped). Mutually exclusive with `allowed_x_handles`. |
 | `from_date` | `string \| null` | `null` | Strict `YYYY-MM-DD` (inclusive UTC). |
@@ -135,12 +136,12 @@ Search public X posts via xAI's Responses API `x_search` tool.
 
 ### `x_read_thread`
 
-Fetch and analyze a specific X post along with parent posts, quoted posts, and key replies.
+Fetch and extract a specific X post along with parent posts, quoted posts, and key replies. Strictly extractive by default (reports only what the fetched thread explicitly states, without speculating from author bios or outside knowledge). Note: xAI's upstream `x_thread_fetch` does not always expose expanded URLs for `https://t.co/...` links; when unavailable, raw `t.co` links are preserved verbatim rather than fetched server-side.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `post_url_or_id` | `string` | required | Full `x.com` / `twitter.com` status URL or numeric status ID. |
-| `question` | `string \| null` | `null` | Optional focus question for thread analysis. |
+| `question` | `string \| null` | `null` | Optional focus question answered strictly from fetched thread text (returns `"Not stated in the fetched thread"` if absent). |
 | `enable_image_understanding` | `bool` | `false` | Analyze images in the thread. |
 | `enable_video_understanding` | `bool` | `false` | Analyze videos in the thread. |
 | `model` | `string \| null` | `null` | Override model (defaults to `grok-4.3`, effort `low`, 2 turns). |
@@ -153,8 +154,9 @@ x-search-mcp serve [--transport stdio|http] [--host 127.0.0.1] [--port 8000] [--
 x-search-mcp login [--no-open] [--print-seed] [--token-file PATH]
 x-search-mcp status [--token-file PATH] [--offline] [--json]
 x-search-mcp logout [--token-file PATH]
-x-search-mcp search "<query>" [--depth quick|standard|deep] [--from YYYY-MM-DD] [--to YYYY-MM-DD] \
-  [--allow @handle ...] [--exclude @handle ...] [--images] [--videos] [--model MODEL] [--max-turns N] [--json]
+x-search-mcp search "<query>" [--depth quick|standard|deep] [--sort mixed|top|latest] \
+  [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--allow @handle ...] [--exclude @handle ...] \
+  [--images] [--videos] [--model MODEL] [--max-turns N] [--json]
 ```
 
 ## Environment Variables

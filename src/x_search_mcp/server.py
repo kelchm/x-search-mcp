@@ -129,6 +129,7 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
     async def x_search(
         query: str,
         depth: Literal["quick", "standard", "deep"] = "standard",
+        sort: Literal["mixed", "top", "latest"] = "mixed",
         allowed_x_handles: list[str] | None = None,
         excluded_x_handles: list[str] | None = None,
         from_date: str | None = None,
@@ -144,6 +145,9 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
             query: Search query or research question about public X posts.
             depth: Search depth preset: ``quick`` (grok-4.3, low, 2 turns),
                 ``standard`` (grok-4.3, medium, 4 turns), or ``deep`` (grok-4.7, high, 6 turns).
+            sort: Search mode guidance: ``mixed`` (default; combines ``Top`` and ``Latest``
+                searches to avoid recency-only bias on high-volume topics), ``top``
+                (high-engagement posts), or ``latest`` (most recent chronological posts).
             allowed_x_handles: Optional allowlist of up to 20 X handles (with or without ``@``).
                 Cannot be combined with ``excluded_x_handles``.
             excluded_x_handles: Optional denylist of up to 20 X handles (with or without ``@``).
@@ -160,6 +164,7 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
             return await xai_client.x_search(
                 query=query,
                 depth=depth,
+                sort=sort,
                 allowed_x_handles=allowed_x_handles,
                 excluded_x_handles=excluded_x_handles,
                 from_date=from_date,
@@ -183,11 +188,16 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
         enable_video_understanding: bool = False,
         model: str | None = None,
     ) -> dict[str, Any]:
-        """Fetch and read a specific X post along with parent posts, quoted posts, and key replies.
+        """Extract a specific X post along with parent posts, quoted posts, and key replies.
+
+        Strictly extractive: reports only what is explicitly stated in the fetched thread
+        without inferring external facts from author bios or background knowledge. Note that
+        xAI's upstream ``x_thread_fetch`` may return raw ``https://t.co/...`` shortlinks when
+        expanded URL metadata is unavailable; those are preserved verbatim.
 
         Args:
             post_url_or_id: Full ``x.com`` / ``twitter.com`` status URL or numeric status ID.
-            question: Optional focus question to answer using the fetched thread.
+            question: Optional focus question to extract answers for from the fetched thread text.
             enable_image_understanding: Enable image analysis for media attached to the thread.
             enable_video_understanding: Enable video analysis for media attached to the thread.
             model: Optional xAI model override (default ``grok-4.3``).
