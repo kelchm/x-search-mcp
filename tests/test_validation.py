@@ -13,6 +13,7 @@ from x_search_mcp.validation import (
     validate_date_range,
     validate_handles,
     validate_query,
+    validate_sort_mode,
 )
 
 
@@ -75,6 +76,7 @@ class TestDateNormalization:
             ("2026-05-01T00:00:00Z", None),  # timestamp instead of date
             ("not-a-date", None),
             (None, "9999-12-31"),  # +1 day overflow
+            ("\u0662\u0660\u0662\u0666-\u0660\u0665-\u0660\u0661", None),  # Unicode digits
         ],
     )
     def test_invalid_or_inverted_dates_rejected(
@@ -170,12 +172,16 @@ class TestPostUrlParsing:
             "",
             "   ",
             "0",
+            "0001",
+            "https://x.com/alice/status/0001",
             "not-a-number",
             "https://example.com/alice/status/123456",
             "https://x.com/alice",
             "https://x.com/alice/status/notnumeric",
             "javascript:alert(1)",
             "https://evilx.com/alice/status/123",
+            "\u0661\u0662\u0663\u0664\u0665\u0666",  # non-ASCII Unicode digits
+            "https://[::1/alice/status/123",  # malformed URL bracket
         ],
     )
     def test_invalid_post_refs_rejected(self, bad: str) -> None:
@@ -255,3 +261,12 @@ class TestModelAndDepthResolution:
             resolve_model_config(preset=preset, max_turns=13)
         with pytest.raises(ValidationError, match="max_turns"):
             resolve_model_config(preset=preset, max_turns=True)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("sort", ["mixed", "top", "latest"])
+    def test_valid_sort_modes(self, sort: str) -> None:
+        assert validate_sort_mode(sort) == sort
+
+    @pytest.mark.parametrize("bad_sort", ["", "recent", "Top", "popular"])
+    def test_invalid_sort_modes_rejected(self, bad_sort: str) -> None:
+        with pytest.raises(ValidationError, match="Invalid sort"):
+            validate_sort_mode(bad_sort)

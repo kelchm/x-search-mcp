@@ -33,8 +33,11 @@ GROK_SHELL_VERSION = "1.0.100"
 # --- Supported models and presets ---
 
 Depth = Literal["quick", "standard", "deep"]
+SortMode = Literal["mixed", "top", "latest"]
 Backend = Literal["api", "proxy"]
 Transport = Literal["stdio", "http"]
+
+SORT_MODES: tuple[str, ...] = ("mixed", "top", "latest")
 
 MIN_MAX_TURNS = 1
 MAX_MAX_TURNS = 12
