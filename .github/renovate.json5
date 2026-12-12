@@ -1,0 +1,17 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended", "helpers:pinGitHubActionDigests", "docker:pinDigests"],
+  enabledManagers: ["pep621", "dockerfile", "github-actions"],
+
+  vulnerabilityAlerts: { enabled: true },
+  osvVulnerabilityAlerts: true,
+  schedule: ["before 6am on saturday"],
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["before 6am on saturday"],
+  },
+
+  packageRules: [
+    { matchManagers: ["github-actions"], groupName: "GitHub Actions" },
+  ],
+}
