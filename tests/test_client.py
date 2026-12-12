@@ -226,9 +226,9 @@ class TestResponseParser:
             },
             resolved_model="grok-4.3",
             fallback_handles_by_id={
-                "111": "wrong_input_handle",
-                "555": "wrong_input_handle",
-                "777": "wrong_input_handle",
+                "111": "wrong_input",
+                "555": "wrong_input",
+                "777": "wrong_input",
                 "999": "kuroqnt",
             },
         )

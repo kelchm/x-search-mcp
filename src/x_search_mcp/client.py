@@ -90,12 +90,12 @@ _SEARCH_TOOL_NAMES = frozenset(
 _MARKDOWN_LINK_STATUS_URL_RE = re.compile(
     r"\]\(\s*https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/"
     r"([A-Za-z0-9_]{1,15})/status(?:es)?/([1-9][0-9]{0,24})(?:/[^)\s]*)?(?:[?#][^)\s]*)?\s*\)",
-    re.IGNORECASE,
+    re.ASCII | re.IGNORECASE,
 )
 _PROSE_STATUS_URL_RE = re.compile(
     r"(?<![A-Za-z0-9_?&=:/%#])https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/"
     r"([A-Za-z0-9_]{1,15})/status(?:es)?/([1-9][0-9]{0,24})(?![0-9])",
-    re.IGNORECASE,
+    re.ASCII | re.IGNORECASE,
 )
 
 
