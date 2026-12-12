@@ -20,10 +20,10 @@ from x_search_mcp.config import (
 )
 from x_search_mcp.errors import ValidationError
 
-_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
-_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-_STATUS_ID_RE = re.compile(r"^[0-9]{1,25}$")
-_STATUS_HOSTS = frozenset(
+HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+STATUS_ID_RE = re.compile(r"^[1-9][0-9]{0,24}$")
+STATUS_HOSTS = frozenset(
     {
         "x.com",
         "www.x.com",
@@ -96,7 +96,7 @@ def _normalize_handle_list(handles: list[str] | None, *, field_name: str) -> lis
         cleaned = raw.strip()
         if cleaned.startswith("@"):
             cleaned = cleaned[1:]
-        if not _HANDLE_RE.match(cleaned):
+        if not HANDLE_RE.match(cleaned):
             raise ValidationError(
                 f"Invalid X handle {raw!r} in {field_name}: expected 1-15 ASCII letters, "
                 "digits, or underscores (optional single leading '@')."
@@ -123,7 +123,7 @@ def validate_handles(
 
 
 def _parse_iso_date(raw: str, *, field_name: str) -> dt.date:
-    if not isinstance(raw, str) or not _ISO_DATE_RE.match(raw):
+    if not isinstance(raw, str) or not ISO_DATE_RE.match(raw):
         raise ValidationError(f"{field_name} must be a strict YYYY-MM-DD date (got {raw!r}).")
     try:
         return dt.date.fromisoformat(raw)
@@ -171,10 +171,8 @@ def parse_post_url_or_id(post_url_or_id: str) -> ParsedPostRef:
 
     raw = post_url_or_id.strip()
 
-    # Bare numeric status ID
-    if _STATUS_ID_RE.match(raw):
-        if int(raw) <= 0:
-            raise ValidationError(f"Invalid X status ID: {raw!r}.")
+    # Bare numeric status ID (positive integer, no leading zeros)
+    if STATUS_ID_RE.match(raw):
         return ParsedPostRef(
             status_id=raw,
             author_handle=None,
@@ -194,7 +192,7 @@ def parse_post_url_or_id(post_url_or_id: str) -> ParsedPostRef:
         )
 
     host = (parsed.hostname or "").lower().rstrip(".")
-    if host not in _STATUS_HOSTS:
+    if host not in STATUS_HOSTS:
         raise ValidationError(
             f"Unsupported host {host!r} in post_url_or_id: expected x.com or twitter.com."
         )
@@ -220,14 +218,14 @@ def parse_post_url_or_id(post_url_or_id: str) -> ParsedPostRef:
     elif len(segments) >= 3 and segments[1].lower() in ("status", "statuses"):
         candidate_handle = segments[0]
         if candidate_handle.lower() != "i":
-            if not _HANDLE_RE.match(candidate_handle):
+            if not HANDLE_RE.match(candidate_handle):
                 raise ValidationError(
                     f"Invalid handle {candidate_handle!r} in X status URL {raw!r}."
                 )
             author_handle = candidate_handle
         status_id = segments[2]
 
-    if not status_id or not _STATUS_ID_RE.match(status_id) or int(status_id) <= 0:
+    if not status_id or not STATUS_ID_RE.match(status_id):
         raise ValidationError(
             f"Could not extract a valid numeric status ID from URL {raw!r}."
         )

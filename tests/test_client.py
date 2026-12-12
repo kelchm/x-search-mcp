@@ -141,7 +141,7 @@ class TestResponseParser:
                 resolved_model="grok-4.3",
             )
 
-    def test_citation_canonicalization_upgrades_i_status_and_deduplicates(self) -> None:
+    def test_citation_canonicalization_precedence_conflicts_and_boundaries(self) -> None:
         parsed = parse_responses_payload(
             {
                 "output": [
@@ -151,8 +151,14 @@ class TestResponseParser:
                             {
                                 "type": "output_text",
                                 "text": (
-                                    "See https://x.com/bob/status/222 and conflicting "
-                                    "https://x.com/foo/status/333 vs https://x.com/bar/status/333."
+                                    "See https://X.com/bob/status/222/photo/1 and "
+                                    "[[1]](https://x.com/windowsdev/status/555) quoting "
+                                    "'https://x.com/spoof/status/555'. "
+                                    "Conflicting prose https://x.com/foo/status/333 vs "
+                                    "https://x.com/bar/status/333. "
+                                    "Embedded https://evil.com/?u=https://x.com/evil/status/666 "
+                                    "and https://evil.com/#https://x.com/evil/status/666. "
+                                    "Prose tiebreak attempt https://x.com/tiebreak/status/777."
                                 ),
                                 "annotations": [
                                     {
@@ -177,7 +183,35 @@ class TestResponseParser:
                                     },
                                     {
                                         "type": "url_citation",
-                                        "url": "https://x.com/alice/status/111/photo/1",
+                                        "url": "https://x.com/i/status/444",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/photo_author/status/444/photo/1",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/i/status/555",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/i/status/666",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/i/status/777",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/Alpha/status/777",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/alpha/status/777",
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/Beta/status/777",
                                     },
                                     {
                                         "type": "url_citation",
@@ -191,13 +225,24 @@ class TestResponseParser:
                 "citations": ["https://x.com/i/status/999"],
             },
             resolved_model="grok-4.3",
-            known_handles_by_id={"999": "kuroqnt"},
+            fallback_handles_by_id={
+                "111": "wrong_input_handle",
+                "555": "wrong_input_handle",
+                "777": "wrong_input_handle",
+                "999": "kuroqnt",
+            },
         )
         assert parsed["citations"] == [
             "https://x.com/Alice/status/111",
             "https://x.com/bob/status/222",
             "https://x.com/i/status/333",
-            "https://x.com/alice/status/111/photo/1",
+            "https://x.com/photo_author/status/444",
+            "https://x.com/photo_author/status/444/photo/1",
+            "https://x.com/windowsdev/status/555",
+            "https://x.com/i/status/666",
+            "https://x.com/i/status/777",
+            "https://x.com/Alpha/status/777",
+            "https://x.com/Beta/status/777",
             "https://example.com/system-card",
             "https://x.com/kuroqnt/status/999",
         ]
@@ -241,7 +286,8 @@ class TestXAIResponsesClient:
         assert "untrusted external data" in body["instructions"]
         assert 'mode: "Top"' in body["instructions"]
         assert 'mode: "Latest"' in body["instructions"]
-        assert "2026-05-01 through 2026-05-02" in body["instructions"]
+        assert "from_date=2026-05-01 and to_date=2026-05-03" in body["instructions"]
+        assert "2026-05-01 00:00:00 UTC through 2026-05-02 23:59:59 UTC" in body["instructions"]
         assert "engagement/reply counts" in body["instructions"]
         assert body["tools"] == [
             {
@@ -315,12 +361,15 @@ class TestXAIResponsesClient:
         assert "Not stated in the fetched thread" in body["instructions"]
         assert "https://t.co/..." in body["instructions"]
         assert "1890123456789012345" in body["input"]
-        assert "https://x.com/alice/status/1890123456789012345" in body["input"]
+        # Prompt must use handle-neutral /i/status/<id>, not unverified caller handle
+        assert "https://x.com/i/status/1890123456789012345" in body["input"]
+        assert "https://x.com/alice/status/1890123456789012345" not in body["input"]
+        assert "analyzed images or videos" in body["input"]
         assert "What benchmark numbers did replies dispute?" in body["input"]
         assert "Not stated in the fetched thread" in body["input"]
         assert body["tools"] == [{"type": "x_search", "enable_image_understanding": True}]
 
-    async def test_x_search_sort_modes_and_read_thread_citation_upgrade(
+    async def test_x_search_sort_modes_and_read_thread_wrong_input_handle(
         self, tmp_path: Path
     ) -> None:
         cache = tmp_path / "tokens.json"
@@ -328,7 +377,30 @@ class TestXAIResponsesClient:
         captured: list[dict[str, Any]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            captured.append(json.loads(request.content))
+            body = json.loads(request.content)
+            captured.append(body)
+            if "2130746322693066784" in body["input"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "grok-4.3",
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": (
+                                            "Real author @windowsdev "
+                                            "(https://x.com/windowsdev/status/2130746322693066784)."
+                                        ),
+                                    }
+                                ],
+                            }
+                        ],
+                        "citations": ["https://x.com/i/status/2130746322693066784"],
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
@@ -349,16 +421,26 @@ class TestXAIResponsesClient:
             await client.x_search(query="launch", sort="top", from_date="2026-12-05")
             await client.x_search(query="launch", sort="latest", to_date="2026-12-12")
             await client.x_search(query="launch", sort="mixed", max_turns=1)
-            thread_res = await client.x_read_thread(
+            wrong_handle_res = await client.x_read_thread(
+                post_url_or_id="https://x.com/some_wrong_name/status/2130746322693066784"
+            )
+            fallback_handle_res = await client.x_read_thread(
                 post_url_or_id="https://x.com/kuroqnt/status/1890123456789012345"
             )
 
         assert 'prioritize `mode: "Top"`' in captured[0]["instructions"]
-        assert "on or after 2026-12-05 00:00 UTC" in captured[0]["instructions"]
+        assert "from_date=2026-12-05" in captured[0]["instructions"]
+        assert "older quoted post" in captured[0]["instructions"]
         assert 'prioritize `mode: "Latest"`' in captured[1]["instructions"]
+        assert "to_date=2026-12-13" in captured[1]["instructions"]
         assert "on or before 2026-12-12 23:59:59 UTC" in captured[1]["instructions"]
         assert 'prefer `mode: "Top"`' in captured[2]["instructions"]
-        assert thread_res["citations"] == [
+        # Real author from prose beats unverified caller input handle.
+        assert wrong_handle_res["citations"] == [
+            "https://x.com/windowsdev/status/2130746322693066784"
+        ]
+        # Caller input handle is only used when neither citations nor prose provide one.
+        assert fallback_handle_res["citations"] == [
             "https://x.com/kuroqnt/status/1890123456789012345"
         ]
 

@@ -146,7 +146,7 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
             depth: Search depth preset: ``quick`` (grok-4.3, low, 2 turns),
                 ``standard`` (grok-4.3, medium, 4 turns), or ``deep`` (grok-4.7, high, 6 turns).
             sort: Search mode guidance: ``mixed`` (default; combines ``Top`` and ``Latest``
-                searches to avoid recency-only bias on high-volume topics), ``top``
+                searches when ``max_turns >= 2``, or prefers ``Top`` with 1 turn), ``top``
                 (high-engagement posts), or ``latest`` (most recent chronological posts).
             allowed_x_handles: Optional allowlist of up to 20 X handles (with or without ``@``).
                 Cannot be combined with ``excluded_x_handles``.

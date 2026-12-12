@@ -124,11 +124,11 @@ Search public X posts via xAI's Responses API `x_search` tool.
 | --- | --- | --- | --- |
 | `query` | `string` | required | Non-empty search query or question. |
 | `depth` | `"quick" \| "standard" \| "deep"` | `"standard"` | `quick`: `grok-4.3` / `low` / 2 turns; `standard`: `grok-4.3` / `medium` / 4 turns; `deep`: `grok-4.7` / `high` / 6 turns. |
-| `sort` | `"mixed" \| "top" \| "latest"` | `"mixed"` | Steers `x_keyword_search` mode: `mixed` combines `Top` + `Latest` to avoid recency-only bias on high-volume topics; `top` favors high-engagement posts; `latest` favors chronological updates. |
+| `sort` | `"mixed" \| "top" \| "latest"` | `"mixed"` | Steers `x_keyword_search` mode: `mixed` combines `Top` + `Latest` when `max_turns >= 2` (or prefers `Top` with 1 turn) to avoid recency-only bias; `top` favors high-engagement posts; `latest` favors chronological updates. |
 | `allowed_x_handles` | `list[str] \| null` | `null` | Up to 20 handles (leading `@` stripped). Mutually exclusive with `excluded_x_handles`. |
 | `excluded_x_handles` | `list[str] \| null` | `null` | Up to 20 handles (leading `@` stripped). Mutually exclusive with `allowed_x_handles`. |
 | `from_date` | `string \| null` | `null` | Strict `YYYY-MM-DD` (inclusive UTC). |
-| `to_date` | `string \| null` | `null` | Strict `YYYY-MM-DD` (inclusive UTC; automatically sent as `+1 day` exclusive to xAI). |
+| `to_date` | `string \| null` | `null` | Strict `YYYY-MM-DD` (inclusive UTC; sent as `+1 day` for xAI's exclusive `to_date` bound, with reported posts filtered to the inclusive UTC window). |
 | `enable_image_understanding` | `bool` | `false` | Analyze images attached to posts. |
 | `enable_video_understanding` | `bool` | `false` | Analyze videos attached to posts. |
 | `model` | `string \| null` | `null` | Override model (`grok-4.3`, `grok-4.5`, `grok-4.6`, `grok-4.7`, `grok-4.20-0309-reasoning`, `grok-4.20-0309-non-reasoning`, `grok-4.20-multi-agent-0309`). |
@@ -136,7 +136,7 @@ Search public X posts via xAI's Responses API `x_search` tool.
 
 ### `x_read_thread`
 
-Fetch and extract a specific X post along with parent posts, quoted posts, and key replies. Strictly extractive by default (reports only what the fetched thread explicitly states, without speculating from author bios or outside knowledge). Note: xAI's upstream `x_thread_fetch` does not always expose expanded URLs for `https://t.co/...` links; when unavailable, raw `t.co` links are preserved verbatim rather than fetched server-side.
+Fetch and extract a specific X post along with parent posts, quoted posts, and key replies. Strictly extractive: reports only what the fetched thread (and analyzed media when enabled) explicitly states, without speculating from author bios or outside knowledge. Note: xAI's upstream `x_thread_fetch` does not always expose expanded URLs for `https://t.co/...` links; when unavailable, raw `t.co` links are preserved verbatim rather than fetched server-side.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |

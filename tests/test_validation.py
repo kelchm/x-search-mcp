@@ -172,6 +172,8 @@ class TestPostUrlParsing:
             "",
             "   ",
             "0",
+            "0001",
+            "https://x.com/alice/status/0001",
             "not-a-number",
             "https://example.com/alice/status/123456",
             "https://x.com/alice",
