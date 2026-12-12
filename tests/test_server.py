@@ -1,0 +1,309 @@
+"""Tests for FastMCP Streamable HTTP gateway compatibility and stdio transport."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from tests.conftest import make_jwt, sample_responses_payload
+from x_search_mcp.auth import TokenManager, TokenState, write_token_file_atomic
+from x_search_mcp.client import XAIResponsesClient
+from x_search_mcp.server import create_http_app, create_mcp_server
+
+MCP_ACCEPT = "application/json, text/event-stream"
+
+
+def _parse_mcp_http_body(response: httpx.Response) -> dict[str, Any]:
+    """Parse either JSON or SSE ``data: {...}`` MCP HTTP responses."""
+    ctype = response.headers.get("content-type", "")
+    if "application/json" in ctype:
+        return response.json()
+    for line in response.text.splitlines():
+        if line.startswith("data: "):
+            return json.loads(line[len("data: ") :])
+    raise AssertionError(f"Could not parse MCP response body: {response.text!r}")
+
+
+class TestFastMCPHttpGatewayCompatibility:
+    async def test_http_no_redirects_offline_init_tools_list_and_healthz(
+        self, tmp_path: Path
+    ) -> None:
+        # Missing token cache and failing transport prove startup/init/tools/list stay 100% offline.
+        network_calls: list[str] = []
+
+        def fail_on_network(request: httpx.Request) -> httpx.Response:
+            network_calls.append(str(request.url))
+            raise AssertionError(f"Unexpected network call during offline handshake: {request.url}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fail_on_network)) as http_client:
+            tm = TokenManager(
+                cache_path=tmp_path / "missing-tokens.json",
+                refresh_token_seed=None,
+                http_client=http_client,
+            )
+            client = XAIResponsesClient(token_manager=tm, http_client=http_client)
+            app = create_http_app(client=client, bearer_token=None)
+
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://testserver",
+                    follow_redirects=False,
+                ) as api:
+                    # 1. /healthz returns 200 even when completely unauthenticated
+                    health = await api.get("/healthz")
+                    assert health.status_code == 200
+                    assert health.json() == {"status": "ok"}
+
+                    # 2. POST /mcp initialize returns 200 with zero 3xx redirects
+                    t0 = time.monotonic()
+                    init_resp = await api.post(
+                        "/mcp",
+                        headers={"Accept": MCP_ACCEPT},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {"name": "pytest", "version": "1.0"},
+                            },
+                        },
+                    )
+                    elapsed_ms = (time.monotonic() - t0) * 1000
+                    assert init_resp.status_code == 200
+                    assert "location" not in init_resp.headers
+                    assert elapsed_ms < 500
+
+                    # 3. Stateless tools/list works with NO mcp-session-id header and returns
+                    #    EXACTLY the two read-only tools.
+                    list_resp = await api.post(
+                        "/mcp",
+                        headers={"Accept": MCP_ACCEPT},
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    )
+                    assert list_resp.status_code == 200
+                    payload = _parse_mcp_http_body(list_resp)
+                    tools = payload["result"]["tools"]
+                    names = sorted(t["name"] for t in tools)
+                    assert names == ["x_read_thread", "x_search"]
+                    for tool in tools:
+                        assert tool["annotations"]["readOnlyHint"] is True
+
+        assert network_calls == []
+
+    async def test_auth_expired_returns_mcp_tool_error_over_http_200(
+        self, tmp_path: Path
+    ) -> None:
+        tm = TokenManager(
+            cache_path=tmp_path / "missing-tokens.json",
+            refresh_token_seed=None,
+        )
+        xai_client = XAIResponsesClient(token_manager=tm)
+        app = create_http_app(client=xai_client, bearer_token=None)
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                follow_redirects=False,
+            ) as api,
+        ):
+            resp = await api.post(
+                "/mcp",
+                headers={"Accept": MCP_ACCEPT},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "x_search",
+                        "arguments": {"query": "test auth expired"},
+                    },
+                },
+            )
+
+        # Must be HTTP 200 with isError: true — NEVER HTTP 401!
+        assert resp.status_code == 200
+        body = _parse_mcp_http_body(resp)
+        result = body["result"]
+        assert result["isError"] is True
+        text = result["content"][0]["text"]
+        assert text.startswith("AUTH_EXPIRED:")
+        assert "x-search-mcp login" in text
+
+    async def test_bearer_token_middleware_enforces_401_on_mcp_not_healthz(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        now = int(time.time())
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": now + 3600}),
+                refresh_token="rt_ok",
+                expires_at=now + 3600,
+            ),
+        )
+
+        def upstream_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=sample_responses_payload())
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream_handler)
+        ) as upstream_http:
+            tm = TokenManager(
+                cache_path=cache, refresh_token_seed=None, http_client=upstream_http
+            )
+            xai_client = XAIResponsesClient(token_manager=tm, http_client=upstream_http)
+            app = create_http_app(client=xai_client, bearer_token="super-secret-token")
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    follow_redirects=False,
+                ) as api,
+            ):
+                # /healthz stays 200 without bearer token
+                health = await api.get("/healthz")
+                assert health.status_code == 200
+
+                # Missing bearer token -> 401
+                r_missing = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                )
+                assert r_missing.status_code == 401
+                assert r_missing.headers.get("www-authenticate") == "Bearer"
+
+                # Wrong bearer token -> 401
+                r_wrong = await api.post(
+                    "/mcp",
+                    headers={
+                        "Accept": MCP_ACCEPT,
+                        "Authorization": "Bearer wrong-token",
+                    },
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                )
+                assert r_wrong.status_code == 401
+
+                # Valid bearer token -> 200 and tool call works end-to-end
+                r_ok = await api.post(
+                    "/mcp",
+                    headers={
+                        "Accept": MCP_ACCEPT,
+                        "Authorization": "Bearer super-secret-token",
+                    },
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search",
+                            "arguments": {"query": "fastmcp", "depth": "quick"},
+                        },
+                    },
+                )
+                assert r_ok.status_code == 200
+                body = _parse_mcp_http_body(r_ok)
+                assert body["result"].get("isError") is not True
+                structured = body["result"].get("structuredContent")
+                if structured is None:
+                    structured = json.loads(body["result"]["content"][0]["text"])
+                assert structured["model"] == "grok-4.3"
+                assert len(structured["citations"]) == 4
+
+    async def test_trailing_slash_does_not_emit_3xx_redirect(self, tmp_path: Path) -> None:
+        mcp = create_mcp_server(
+            client=XAIResponsesClient(
+                token_manager=TokenManager(
+                    cache_path=tmp_path / "missing.json", refresh_token_seed=None
+                )
+            )
+        )
+        app = create_http_app(mcp=mcp, bearer_token=None)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                follow_redirects=False,
+            ) as api,
+        ):
+            resp = await api.post(
+                "/mcp/",
+                headers={"Accept": MCP_ACCEPT},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+        assert not (300 <= resp.status_code < 400)
+
+
+class TestStdioSmoke:
+    def test_stdio_initialize_and_tools_list_smoke(self, tmp_path: Path) -> None:
+        env = os.environ.copy()
+        env["X_SEARCH_MCP_TOKEN_CACHE"] = str(tmp_path / "nonexistent-tokens.json")
+        env.pop("XAI_REFRESH_TOKEN_SEED", None)
+        env["X_SEARCH_MCP_TRANSPORT"] = "stdio"
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "x_search_mcp.cli", "serve", "--transport", "stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            messages = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "stdio-smoke", "version": "0.1.0"},
+                    },
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            ]
+            for msg in messages:
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
+
+            init_line = proc.stdout.readline()
+            list_line = proc.stdout.readline()
+            assert init_line, "Expected initialize JSON-RPC response on stdout"
+            assert list_line, "Expected tools/list JSON-RPC response on stdout"
+
+            init_resp = json.loads(init_line)
+            list_resp = json.loads(list_line)
+
+            assert init_resp["id"] == 1
+            assert init_resp["result"]["serverInfo"]["name"] == "x-search-mcp"
+
+            assert list_resp["id"] == 2
+            tool_names = sorted(t["name"] for t in list_resp["result"]["tools"])
+            assert tool_names == ["x_read_thread", "x_search"]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)

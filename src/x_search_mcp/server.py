@@ -1,0 +1,268 @@
+"""FastMCP server and Streamable HTTP app for x-search-mcp."""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import sys
+from pathlib import Path
+from typing import Any, Literal
+
+import uvicorn
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from x_search_mcp import __version__
+from x_search_mcp.auth import TokenManager
+from x_search_mcp.client import XAIResponsesClient
+from x_search_mcp.config import (
+    get_bearer_token,
+    get_http_host,
+    get_http_port,
+    get_transport,
+)
+from x_search_mcp.errors import AuthExpiredError, XSearchError
+
+logger = logging.getLogger(__name__)
+
+_UNSET = object()
+
+SERVER_INSTRUCTIONS = (
+    "Read-only MCP server for searching and reading public X (Twitter) posts via xAI's "
+    "Responses API x_search tool. Exposes x_search and x_read_thread only."
+)
+
+_READ_ONLY_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
+
+
+class BearerTokenMiddleware:
+    """Optional constant-time Bearer auth middleware for standalone HTTP deployments.
+
+    Only enforces HTTP 401 when ``X_SEARCH_MCP_BEARER_TOKEN`` is explicitly configured.
+    Always leaves ``GET /healthz`` accessible for Kubernetes liveness/readiness probes.
+    """
+
+    def __init__(self, app: ASGIApp, *, token: str) -> None:
+        self.app = app
+        self._expected_bytes = token.encode("utf-8")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        method = scope.get("method", "").upper()
+        if path == "/healthz" and method == "GET":
+            await self.app(scope, receive, send)
+            return
+
+        auth_header = ""
+        for name, value in scope.get("headers", ()):
+            if name.lower() == b"authorization":
+                auth_header = value.decode("latin-1").strip()
+                break
+
+        authorized = False
+        parts = auth_header.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            provided = parts[1].strip().encode("utf-8")
+            authorized = hmac.compare_digest(provided, self._expected_bytes)
+
+        if not authorized:
+            response = JSONResponse(
+                {"error": "unauthorized"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
+    """Construct a FastMCP server exposing exactly two read-only X tools.
+
+    Never touches ``auth.x.ai`` or ``api.x.ai`` at creation, ``initialize``, or
+    ``tools/list`` time — credentials are loaded lazily on tool invocation.
+    """
+    xai_client = client or XAIResponsesClient()
+    mcp = FastMCP(
+        name="x-search-mcp",
+        version=__version__,
+        instructions=SERVER_INSTRUCTIONS,
+    )
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(_request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok"}, status_code=200)
+
+    @mcp.tool(name="x_search", annotations=_READ_ONLY_ANNOTATIONS)
+    async def x_search(
+        query: str,
+        depth: Literal["quick", "standard", "deep"] = "standard",
+        allowed_x_handles: list[str] | None = None,
+        excluded_x_handles: list[str] | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        enable_image_understanding: bool = False,
+        enable_video_understanding: bool = False,
+        model: str | None = None,
+        max_turns: int | None = None,
+    ) -> dict[str, Any]:
+        """Search public X posts via xAI's x_search tool.
+
+        Args:
+            query: Search query or research question about public X posts.
+            depth: Search depth preset: ``quick`` (grok-4.3, low, 2 turns),
+                ``standard`` (grok-4.3, medium, 4 turns), or ``deep`` (grok-4.7, high, 6 turns).
+            allowed_x_handles: Optional allowlist of up to 20 X handles (with or without ``@``).
+                Cannot be combined with ``excluded_x_handles``.
+            excluded_x_handles: Optional denylist of up to 20 X handles (with or without ``@``).
+                Cannot be combined with ``allowed_x_handles``.
+            from_date: Optional inclusive UTC start date (``YYYY-MM-DD``).
+            to_date: Optional inclusive UTC end date (``YYYY-MM-DD``). Automatically converted to
+                exclusive ``+1 day`` when sent to xAI.
+            enable_image_understanding: Enable image analysis on returned posts.
+            enable_video_understanding: Enable video analysis on returned posts.
+            model: Optional xAI model override (e.g., ``grok-4.3``, ``grok-4.7``).
+            max_turns: Optional server-side search turn budget (1..12).
+        """
+        try:
+            return await xai_client.x_search(
+                query=query,
+                depth=depth,
+                allowed_x_handles=allowed_x_handles,
+                excluded_x_handles=excluded_x_handles,
+                from_date=from_date,
+                to_date=to_date,
+                enable_image_understanding=enable_image_understanding,
+                enable_video_understanding=enable_video_understanding,
+                model=model,
+                max_turns=max_turns,
+            )
+        except AuthExpiredError as exc:
+            # Surface upstream auth expiry as an MCP tool error over HTTP 200 (never HTTP 401).
+            raise ToolError(str(exc)) from None
+        except XSearchError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(name="x_read_thread", annotations=_READ_ONLY_ANNOTATIONS)
+    async def x_read_thread(
+        post_url_or_id: str,
+        question: str | None = None,
+        enable_image_understanding: bool = False,
+        enable_video_understanding: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch and read a specific X post along with parent posts, quoted posts, and key replies.
+
+        Args:
+            post_url_or_id: Full ``x.com`` / ``twitter.com`` status URL or numeric status ID.
+            question: Optional focus question to answer using the fetched thread.
+            enable_image_understanding: Enable image analysis for media attached to the thread.
+            enable_video_understanding: Enable video analysis for media attached to the thread.
+            model: Optional xAI model override (default ``grok-4.3``).
+        """
+        try:
+            return await xai_client.x_read_thread(
+                post_url_or_id=post_url_or_id,
+                question=question,
+                enable_image_understanding=enable_image_understanding,
+                enable_video_understanding=enable_video_understanding,
+                model=model,
+            )
+        except AuthExpiredError as exc:
+            raise ToolError(str(exc)) from None
+        except XSearchError as exc:
+            raise ToolError(str(exc)) from None
+
+    return mcp
+
+
+def create_http_app(
+    *,
+    mcp: FastMCP | None = None,
+    client: XAIResponsesClient | None = None,
+    bearer_token: str | object | None = _UNSET,
+) -> Starlette:
+    """Build the stateless Streamable HTTP ASGI application for MCP gateways/MCPHub.
+
+    Key invariants:
+    - ``stateless_http=True`` (no sticky sessions or stale ``mcp-session-id`` 404s)
+    - Serves ``/mcp`` directly with ``redirect_slashes=False`` (zero 3xx redirects)
+    - Serves ``GET /healthz`` with HTTP 200 even when unauthenticated
+    - Enforces HTTP 401 strictly for optional ``X_SEARCH_MCP_BEARER_TOKEN`` mismatch
+    """
+    server = mcp or create_mcp_server(client=client)
+    resolved_token = get_bearer_token() if bearer_token is _UNSET else bearer_token
+    middleware = (
+        [Middleware(BearerTokenMiddleware, token=resolved_token)]
+        if isinstance(resolved_token, str) and resolved_token
+        else None
+    )
+    app = server.http_app(
+        path="/mcp",
+        stateless_http=True,
+        middleware=middleware,
+        host_origin_protection=False,
+    )
+    app.router.redirect_slashes = False
+    return app
+
+
+def run_server(
+    *,
+    transport: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    token_cache: Path | None = None,
+) -> None:
+    """Run the MCP server using either ``stdio`` or stateless Streamable ``http``."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+    raw_transport = (transport or get_transport()).strip().lower()
+    if raw_transport not in ("stdio", "http", "streamable-http"):
+        raise ValueError(
+            f"Unsupported transport {raw_transport!r}. Expected 'stdio' or 'http'."
+        )
+
+    token_manager = TokenManager(cache_path=token_cache)
+    xai_client = XAIResponsesClient(token_manager=token_manager)
+    mcp = create_mcp_server(client=xai_client)
+
+    if raw_transport == "stdio":
+        mcp.run(transport="stdio", show_banner=False)
+        return
+
+    bind_host = host if host is not None else get_http_host()
+    bind_port = port if port is not None else get_http_port()
+    app = create_http_app(mcp=mcp)
+    logger.info(
+        "Starting x-search-mcp stateless Streamable HTTP server on http://%s:%d/mcp",
+        bind_host,
+        bind_port,
+    )
+    uvicorn.run(
+        app,
+        host=bind_host,
+        port=bind_port,
+        lifespan="on",
+        timeout_graceful_shutdown=2,
+        log_level="info",
+    )
