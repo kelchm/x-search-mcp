@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from tests.conftest import make_jwt, sample_responses_payload
 from x_search_mcp.auth import TokenManager, TokenState, write_token_file_atomic
@@ -176,9 +177,11 @@ class TestFastMCPHttpGatewayCompatibility:
                     follow_redirects=False,
                 ) as api,
             ):
-                # /healthz stays 200 without bearer token
+                # /healthz stays 200 without bearer token (both GET and HEAD)
                 health = await api.get("/healthz")
                 assert health.status_code == 200
+                health_head = await api.head("/healthz")
+                assert health_head.status_code == 200
 
                 # Missing bearer token -> 401
                 r_missing = await api.post(
@@ -248,7 +251,78 @@ class TestFastMCPHttpGatewayCompatibility:
                 headers={"Accept": MCP_ACCEPT},
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
             )
-        assert not (300 <= resp.status_code < 400)
+        assert resp.status_code == 404
+
+    async def test_loopback_host_origin_protection_blocks_dns_rebinding(
+        self, tmp_path: Path
+    ) -> None:
+        app = create_http_app(
+            client=XAIResponsesClient(
+                token_manager=TokenManager(
+                    cache_path=tmp_path / "missing.json", refresh_token_seed=None
+                )
+            ),
+            bearer_token=None,
+            host_origin_protection="auto",
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:8000",
+                follow_redirects=False,
+            ) as api,
+        ):
+            r_ok = await api.post(
+                "/mcp",
+                headers={"Accept": MCP_ACCEPT},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            r_bad_host = await api.post(
+                "/mcp",
+                headers={"Accept": MCP_ACCEPT, "Host": "evil.example"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            r_bad_origin = await api.post(
+                "/mcp",
+                headers={"Accept": MCP_ACCEPT, "Origin": "https://evil.example"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+        assert r_ok.status_code == 200
+        assert r_bad_host.status_code == 421
+        assert r_bad_origin.status_code == 403
+
+    async def test_bearer_token_strips_trailing_newline_and_rejects_whitespace_only(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(ValueError, match="whitespace-only"):
+            create_http_app(bearer_token="   \n")
+
+        app = create_http_app(
+            client=XAIResponsesClient(
+                token_manager=TokenManager(
+                    cache_path=tmp_path / "missing.json", refresh_token_seed=None
+                )
+            ),
+            bearer_token="secret-with-newline\n",
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                follow_redirects=False,
+            ) as api,
+        ):
+            r_ok = await api.post(
+                "/mcp",
+                headers={
+                    "Accept": MCP_ACCEPT,
+                    "Authorization": "Bearer secret-with-newline",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+        assert r_ok.status_code == 200
 
 
 class TestStdioSmoke:

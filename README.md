@@ -68,7 +68,7 @@ Multiple concurrent `stdio` harnesses safely share `~/.config/x-search-mcp/token
 x-search-mcp serve --transport http --host 127.0.0.1 --port 8000
 ```
 
-The MCP endpoint is served directly at `http://127.0.0.1:8000/mcp` (no trailing-slash redirect) and health checks at `http://127.0.0.1:8000/healthz`.
+The MCP endpoint is served directly at `http://127.0.0.1:8000/mcp` (no trailing-slash redirect; `/mcp/` returns `404`) and health checks at `http://127.0.0.1:8000/healthz`. Loopback binds (`127.0.0.1`, `localhost`, `::1`) enable Host/Origin DNS-rebinding protection automatically; non-loopback binds (`0.0.0.0`) disable it for reverse proxies and MCPHub.
 
 For standalone HTTP deployments exposed outside a trusted gateway, set `X_SEARCH_MCP_BEARER_TOKEN` to require `Authorization: Bearer <token>` on `/mcp` (leaves `/healthz` open):
 
@@ -148,7 +148,8 @@ Fetch and analyze a specific X post along with parent posts, quoted posts, and k
 ## CLI Reference
 
 ```bash
-x-search-mcp [serve] [--transport stdio|http] [--host 127.0.0.1] [--port 8000] [--token-file PATH]
+x-search-mcp
+x-search-mcp serve [--transport stdio|http] [--host 127.0.0.1] [--port 8000] [--token-file PATH]
 x-search-mcp login [--no-open] [--print-seed] [--token-file PATH]
 x-search-mcp status [--token-file PATH] [--offline] [--json]
 x-search-mcp logout [--token-file PATH]

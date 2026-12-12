@@ -17,7 +17,12 @@ from x_search_mcp.client import (
     XAIResponsesClient,
     parse_responses_payload,
 )
-from x_search_mcp.errors import AuthExpiredError, EntitlementError, RateLimitError
+from x_search_mcp.errors import (
+    AuthExpiredError,
+    EntitlementError,
+    RateLimitError,
+    UpstreamAPIError,
+)
 from x_search_mcp.validation import validate_date_range
 
 
@@ -91,6 +96,49 @@ class TestResponseParser:
         assert "date_window_utc" not in parsed
         assert parsed["usage"]["cost_usd_equiv"] is None
         assert parsed["usage"]["x_search_calls"] == 0
+        assert parsed["usage"]["x_posts_fetched"] is None
+        assert parsed["usage"]["x_users_fetched"] is None
+
+    def test_custom_tool_call_falls_back_to_arguments_and_unknown_post_counts_stay_none(
+        self,
+    ) -> None:
+        parsed = parse_responses_payload(
+            {
+                "output": [
+                    {
+                        "type": "custom_tool_call",
+                        "name": "x_thread_fetch",
+                        "arguments": '{"post_id": "123"}',
+                    }
+                ],
+                "usage": {"num_sources_used": 7},
+            },
+            resolved_model="grok-4.3",
+        )
+        assert parsed["tool_calls"] == [
+            {"name": "x_thread_fetch", "arguments": '{"post_id": "123"}'}
+        ]
+        assert parsed["usage"]["x_search_calls"] == 1
+        assert parsed["usage"]["x_posts_fetched"] is None
+        assert parsed["usage"]["x_users_fetched"] is None
+
+    def test_incomplete_and_error_response_payloads(self) -> None:
+        inc = parse_responses_payload(
+            {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [],
+            },
+            resolved_model="grok-4.3",
+        )
+        assert inc["status"] == "incomplete"
+        assert inc["incomplete_details"] == {"reason": "max_output_tokens"}
+
+        with pytest.raises(UpstreamAPIError, match="backend overloaded"):
+            parse_responses_payload(
+                {"error": {"message": "backend overloaded"}},
+                resolved_model="grok-4.3",
+            )
 
 
 class TestXAIResponsesClient:
@@ -316,3 +364,21 @@ class TestXAIResponsesClient:
 
         assert exc_info.value.retry_after == "42"
         assert calls == ["https://api.x.ai/v1/responses"]
+
+    async def test_read_timeout_includes_exception_type_and_timeout_env_hint(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            with pytest.raises(
+                UpstreamAPIError,
+                match=r"ReadTimeout.*X_SEARCH_MCP_HTTP_TIMEOUT_SECS",
+            ):
+                await client.x_search(query="slow deep search")

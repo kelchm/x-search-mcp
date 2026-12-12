@@ -22,17 +22,18 @@ def sample_responses_payload() -> dict[str, Any]:
     """Return a realistic xAI Responses API JSON payload with annotations and usage."""
     return {
         "id": "resp_123",
+        "status": "completed",
         "model": "grok-4.3",
         "output": [
             {
                 "type": "custom_tool_call",
                 "name": "x_keyword_search",
-                "arguments": '{"query": "fastmcp release"}',
+                "input": '{"query": "fastmcp release"}',
             },
             {
                 "type": "custom_tool_call",
                 "name": "x_user_search",
-                "arguments": '{"query": "fastmcp"}',
+                "input": '{"query": "fastmcp"}',
             },
             {
                 "type": "custom_tool_call",
@@ -78,15 +79,16 @@ def sample_responses_payload() -> dict[str, Any]:
             {"url": "https://x.com/dave/status/444"},
             "https://x.com/alice/status/111",
         ],
-        "server_side_tool_usage": {
-            "SERVER_SIDE_TOOL_X_SEARCH": 3,
-        },
         "usage": {
             "input_tokens": 1200,
             "input_tokens_details": {"cached_tokens": 350},
             "output_tokens": 420,
             "output_tokens_details": {"reasoning_tokens": 180},
-            "num_sources_used": 9,
+            "server_side_tool_usage_details": {
+                "x_search_calls": 3,
+                "x_posts_fetched": 9,
+                "x_users_fetched": 1,
+            },
             "cost_in_usd_ticks": 12345678,
         },
     }

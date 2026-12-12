@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from x_search_mcp.auth import TokenManager
+from x_search_mcp.auth import TokenManager, format_httpx_error
 from x_search_mcp.config import (
     READ_THREAD_PRESET,
     XAI_API_RESPONSES_URL,
@@ -61,6 +61,18 @@ def parse_responses_payload(
     date_window: DateWindow | None = None,
 ) -> dict[str, Any]:
     """Extract structured answer, citations, tool calls, and usage from xAI Responses JSON."""
+    payload_error = data.get("error")
+    if payload_error:
+        if isinstance(payload_error, dict):
+            err_msg = (
+                payload_error.get("message")
+                or payload_error.get("code")
+                or str(payload_error)
+            )
+        else:
+            err_msg = str(payload_error)
+        raise UpstreamAPIError(f"xAI Responses API returned an error payload: {err_msg}")
+
     output_items = data.get("output")
     if not isinstance(output_items, list):
         output_items = []
@@ -102,8 +114,11 @@ def parse_responses_payload(
                 message_texts.append("".join(parts))
         elif item_type == "custom_tool_call":
             entry: dict[str, Any] = {"name": item.get("name")}
-            if "arguments" in item and item["arguments"] is not None:
-                entry["arguments"] = item["arguments"]
+            raw_args = item.get("input")
+            if raw_args is None:
+                raw_args = item.get("arguments")
+            if raw_args is not None:
+                entry["arguments"] = raw_args
             tool_calls.append(entry)
 
     # Top-level citations (strings or dicts with "url")
@@ -135,6 +150,12 @@ def parse_responses_payload(
         "model": model_value,
         "usage": usage_out,
     }
+    status = data.get("status")
+    if isinstance(status, str) and status and status != "completed":
+        result["status"] = status
+        incomplete_details = data.get("incomplete_details")
+        if incomplete_details is not None:
+            result["incomplete_details"] = incomplete_details
     if date_window is not None:
         result["date_window_utc"] = date_window.to_dict()
     return result
@@ -178,7 +199,7 @@ def _parse_usage(data: dict[str, Any], tool_calls: list[dict[str, Any]]) -> dict
                 return parsed
         return None
 
-    # Fallback counts derived from server-side custom_tool_call items when API omits counters.
+    # Fallback count for x_search_calls derived from server-side custom_tool_call items.
     x_tool_names = [
         tc.get("name")
         for tc in tool_calls
@@ -186,12 +207,6 @@ def _parse_usage(data: dict[str, Any], tool_calls: list[dict[str, Any]]) -> dict
     ]
     inferred_search_calls = sum(
         1 for name in x_tool_names if name in _SEARCH_TOOL_NAMES or name.startswith("x_")
-    )
-    inferred_posts_fetched = sum(
-        1 for name in x_tool_names if name in ("x_thread_fetch", "x_post_fetch")
-    )
-    inferred_users_fetched = sum(
-        1 for name in x_tool_names if name in ("x_user_search", "x_user_fetch")
     )
 
     x_search_calls = _first_int(
@@ -207,20 +222,13 @@ def _parse_usage(data: dict[str, Any], tool_calls: list[dict[str, Any]]) -> dict
         usage.get("x_posts_fetched"),
         ss_usage.get("x_posts_fetched"),
         ss_usage.get("SERVER_SIDE_TOOL_X_POSTS_FETCHED"),
-        ss_usage.get("x_thread_fetch"),
-        usage.get("num_sources_used"),
     )
-    if x_posts_fetched is None:
-        x_posts_fetched = inferred_posts_fetched
 
     x_users_fetched = _first_int(
         usage.get("x_users_fetched"),
         ss_usage.get("x_users_fetched"),
         ss_usage.get("SERVER_SIDE_TOOL_X_USERS_FETCHED"),
-        ss_usage.get("x_user_search"),
     )
-    if x_users_fetched is None:
-        x_users_fetched = inferred_users_fetched
 
     input_tokens = _first_int(usage.get("input_tokens"))
     cached_tokens = _first_int(
@@ -331,7 +339,10 @@ class XAIResponsesClient:
             try:
                 resp = await client.post(url, json=payload, headers=headers, timeout=timeout)
             except httpx.HTTPError as exc:
-                raise UpstreamAPIError(f"Failed to contact xAI Responses API: {exc}") from exc
+                raise UpstreamAPIError(
+                    "Failed to contact xAI Responses API: "
+                    f"{format_httpx_error(exc, include_timeout_hint=True)}"
+                ) from exc
 
             if resp.status_code == 401:
                 token, _ = await self.token_manager.force_refresh(
@@ -343,7 +354,8 @@ class XAIResponsesClient:
                     resp = await client.post(url, json=payload, headers=headers, timeout=timeout)
                 except httpx.HTTPError as exc:
                     raise UpstreamAPIError(
-                        f"Failed to contact xAI Responses API on retry: {exc}"
+                        "Failed to contact xAI Responses API on retry: "
+                        f"{format_httpx_error(exc, include_timeout_hint=True)}"
                     ) from exc
 
         if resp.status_code == 401:

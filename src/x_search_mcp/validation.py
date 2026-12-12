@@ -146,10 +146,19 @@ def validate_date_range(
     if from_d is None and to_d is None:
         return None
 
+    to_exclusive_sent: str | None = None
+    if to_d is not None:
+        try:
+            to_exclusive_sent = (to_d + dt.timedelta(days=1)).isoformat()
+        except OverflowError as exc:
+            raise ValidationError(
+                f"to_date ({to_d.isoformat()}) cannot be incremented by one day."
+            ) from exc
+
     return DateWindow(
         from_date=from_d.isoformat() if from_d is not None else None,
         to_inclusive=to_d.isoformat() if to_d is not None else None,
-        to_exclusive_sent=(to_d + dt.timedelta(days=1)).isoformat() if to_d is not None else None,
+        to_exclusive_sent=to_exclusive_sent,
     )
 
 

@@ -49,6 +49,7 @@ class TestEndpointHostPinning:
             "https://x.ai.evil.com/oauth2/token",  # prefix hijack
             "https://auth.x.ai@evil.com/oauth2/token",  # userinfo trick
             "https://auth.x.ai:8443/oauth2/token",  # non-443 port
+            "https://auth.x.ai:notaport/oauth2/token",  # malformed port
             "",
         ],
     )
@@ -489,3 +490,396 @@ class TestDeviceFlowAndLogout:
         tm = TokenManager(cache_path=cache, refresh_token_seed=None)
         with pytest.raises(AuthExpiredError, match=r"^AUTH_EXPIRED:.*corrupted"):
             await tm.get_access_token()
+
+    async def test_non_utf8_token_cache_raises_auth_expired(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        cache.write_bytes(b"\xff\xfe\x00\x80")
+        tm = TokenManager(cache_path=cache, refresh_token_seed=None)
+        with pytest.raises(AuthExpiredError, match=r"^AUTH_EXPIRED:.*UnicodeDecodeError"):
+            await tm.get_access_token()
+
+    async def test_device_polling_retries_transient_errors_and_5xx(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        now = 1_800_000_000.0
+        attempt = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempt
+            url = str(request.url)
+            if url.endswith("/.well-known/openid-configuration"):
+                return httpx.Response(404)
+            if url == "https://auth.x.ai/oauth2/device/code":
+                return httpx.Response(
+                    200,
+                    json={
+                        "device_code": "dev_retry",
+                        "user_code": "WXYZ-1234",
+                        "verification_uri": "https://auth.x.ai/device",
+                        "expires_in": 600,
+                        "interval": 1,
+                    },
+                )
+            attempt += 1
+            if attempt == 1:
+                raise httpx.ConnectError("temporary dns hiccup")
+            if attempt == 2:
+                return httpx.Response(503, text="service unavailable")
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": make_jwt({"exp": int(now) + 3600}),
+                    "refresh_token": "rt_recovered",
+                    "expires_in": 3600,
+                },
+            )
+
+        async def fast_sleep(_secs: float) -> None:
+            return None
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(
+                cache_path=cache,
+                refresh_token_seed=None,
+                http_client=http_client,
+                clock=lambda: now,
+            )
+            device = await tm.start_device_flow()
+            state = await tm.poll_device_token(device, sleep_fn=fast_sleep)
+
+        assert attempt == 3
+        assert state.refresh_token == "rt_recovered"
+
+
+class TestSingleUseRefreshEdgeCases:
+    async def test_cancelled_caller_does_not_lose_rotated_refresh_token(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: caller cancellation mid-refresh must still persist the rotated token."""
+        cache = tmp_path / "tokens.json"
+        now = 1_800_000_000.0
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": int(now) + 10, "gen": 0}),
+                refresh_token="rt_0",
+                expires_at=int(now) + 10,
+                refreshed_at=now - 3600,
+            ),
+        )
+
+        # Single-use rotating OAuth server: each refresh_token can only be used once.
+        valid_rt = "rt_0"
+        gen = 0
+        exchange_started = asyncio.Event()
+        release_response = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal valid_rt, gen
+            if str(request.url).endswith("/.well-known/openid-configuration"):
+                return httpx.Response(404)
+            form = dict(
+                pair.split("=", 1) for pair in request.content.decode("utf-8").split("&")
+            )
+            if form["refresh_token"] != valid_rt:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            # Consume old token immediately before network response finishes.
+            gen += 1
+            valid_rt = f"rt_{gen}"
+            exchange_started.set()
+            await release_response.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": make_jwt({"exp": int(now) + 3600, "gen": gen}),
+                    "refresh_token": valid_rt,
+                    "expires_in": 3600,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(
+                cache_path=cache,
+                refresh_token_seed=None,
+                http_client=http_client,
+                clock=lambda: now,
+            )
+            task = asyncio.create_task(tm.get_access_token())
+            await exchange_started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # Let the shielded exchange finish and drain on shutdown.
+            release_response.set()
+            await tm.aclose()
+
+            # Rotated token must be persisted on disk and usable by a fresh TokenManager.
+            saved = read_token_file(cache)
+            assert saved is not None
+            assert saved.refresh_token == "rt_1"
+
+            tm2 = TokenManager(
+                cache_path=cache,
+                refresh_token_seed=None,
+                http_client=http_client,
+                clock=lambda: now + 3550,  # trigger next proactive rotation
+            )
+            next_tok = await tm2.get_access_token()
+            assert next_tok
+            saved2 = read_token_file(cache)
+            assert saved2 is not None
+            assert saved2.refresh_token == "rt_2"
+
+    async def test_unwritable_cache_preserves_rotated_tokens_across_expiry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M3: when disk writes fail, memory stays ahead of stale disk and seed."""
+        cache = tmp_path / "tokens.json"
+        now = 1_800_000_000.0
+        current_time = now
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": int(now) + 10, "gen": 0}),
+                refresh_token="rt_0",
+                expires_at=int(now) + 10,
+                refreshed_at=now - 3600,
+            ),
+        )
+
+        # Simulate a read-only filesystem on every write attempt.
+        def fail_write(_path: Path, _state: TokenState) -> None:
+            raise PermissionError("read-only filesystem")
+
+        monkeypatch.setattr("x_search_mcp.auth.write_token_file_atomic", fail_write)
+
+        valid_rt = "rt_0"
+        gen = 0
+        seen_rts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal valid_rt, gen
+            if str(request.url).endswith("/.well-known/openid-configuration"):
+                return httpx.Response(404)
+            form = dict(
+                pair.split("=", 1) for pair in request.content.decode("utf-8").split("&")
+            )
+            rt = form["refresh_token"]
+            seen_rts.append(rt)
+            if rt != valid_rt:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            gen += 1
+            valid_rt = f"rt_{gen}"
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": make_jwt({"exp": int(current_time) + 600, "gen": gen}),
+                    "refresh_token": valid_rt,
+                    "expires_in": 600,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(
+                cache_path=cache,
+                refresh_token_seed=None,
+                http_client=http_client,
+                clock=lambda: current_time,
+            )
+            tok1 = await tm.get_access_token()
+            assert tok1
+
+            # Advance past expiry -> must rotate from in-memory rt_1, NOT stale disk rt_0.
+            current_time += 700
+            tok2 = await tm.get_access_token()
+            assert tok2 != tok1
+            assert seen_rts == ["rt_0", "rt_1"]
+
+    async def test_unwritable_cache_with_seed_does_not_replay_seed_on_expiry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache = tmp_path / "missing" / "tokens.json"
+        current_time = 1_800_000_000.0
+
+        def fail_write(_path: Path, _state: TokenState) -> None:
+            raise PermissionError("read-only filesystem")
+
+        monkeypatch.setattr("x_search_mcp.auth.write_token_file_atomic", fail_write)
+
+        valid_rt = "seed_once"
+        seen_rts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal valid_rt
+            if str(request.url).endswith("/.well-known/openid-configuration"):
+                return httpx.Response(404)
+            form = dict(
+                pair.split("=", 1) for pair in request.content.decode("utf-8").split("&")
+            )
+            rt = form["refresh_token"]
+            seen_rts.append(rt)
+            if rt != valid_rt:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            valid_rt = f"rotated_from_{rt}"
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": make_jwt({"exp": int(current_time) + 600, "rt": valid_rt}),
+                    "refresh_token": valid_rt,
+                    "expires_in": 600,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(
+                cache_path=cache,
+                refresh_token_seed="seed_once",
+                http_client=http_client,
+                clock=lambda: current_time,
+            )
+            await tm.get_access_token()
+            current_time += 700
+            await tm.get_access_token()
+
+        assert seen_rts == ["seed_once", "rotated_from_seed_once"]
+
+    async def test_stale_seed_falls_back_to_valid_cached_login_and_is_not_retried(
+        self, tmp_path: Path
+    ) -> None:
+        """M4: a dead seed must not block a valid login cache, and shouldn't retry each call."""
+        cache = tmp_path / "tokens.json"
+        now = 1_800_000_000.0
+        good_jwt = make_jwt({"exp": int(now) + 3600, "user": "logged_in"})
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=good_jwt,
+                refresh_token="rt_good",
+                expires_at=int(now) + 3600,
+                refreshed_at=now,
+            ),
+        )
+
+        token_requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url).endswith("/.well-known/openid-configuration"):
+                return httpx.Response(404)
+            form = dict(
+                pair.split("=", 1) for pair in request.content.decode("utf-8").split("&")
+            )
+            token_requests.append(form["refresh_token"])
+            return httpx.Response(400, json={"error": "invalid_grant"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(
+                cache_path=cache,
+                refresh_token_seed="dead_seed",
+                http_client=http_client,
+                clock=lambda: now,
+            )
+            assert await tm.get_access_token() == good_jwt
+            # Second call should NOT retry the dead seed.
+            assert await tm.get_access_token() == good_jwt
+
+        assert token_requests == ["dead_seed"]
+
+    async def test_proactive_refresh_5xx_keeps_still_valid_token(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        now = 1_800_000_000.0
+        valid_jwt = make_jwt({"exp": int(now) + 90})  # within 120s leeway, still valid 90s
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=valid_jwt,
+                refresh_token="rt_1",
+                expires_at=int(now) + 90,
+                refreshed_at=now - 3500,
+            ),
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if str(request.url).endswith("/.well-known/openid-configuration"):
+                return httpx.Response(404)
+            return httpx.Response(503, text="temporarily unavailable")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(
+                cache_path=cache,
+                refresh_token_seed=None,
+                http_client=http_client,
+                clock=lambda: now,
+            )
+            assert await tm.get_access_token() == valid_jwt
+
+    async def test_persistent_401_does_not_keep_rotating_within_dedup_window(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        now = 1_800_000_000.0
+        tok_0 = make_jwt({"exp": int(now) + 3600, "gen": 0})
+        tok_1 = make_jwt({"exp": int(now) + 3600, "gen": 1})
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=tok_0,
+                refresh_token="rt_0",
+                expires_at=int(now) + 3600,
+                refreshed_at=now - 60,
+            ),
+        )
+
+        refreshes = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal refreshes
+            if str(request.url).endswith("/.well-known/openid-configuration"):
+                return httpx.Response(404)
+            refreshes += 1
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": tok_1,
+                    "refresh_token": f"rt_{refreshes}",
+                    "expires_in": 3600,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(
+                cache_path=cache,
+                refresh_token_seed=None,
+                http_client=http_client,
+                clock=lambda: now,
+            )
+            # First 401 refreshes tok_0 -> tok_1.
+            new_tok, _ = await tm.force_refresh(failed_token=tok_0)
+            assert new_tok == tok_1
+            assert refreshes == 1
+
+            # Immediate 401 on tok_1 within 20s raises AuthExpiredError without rotating again.
+            with pytest.raises(AuthExpiredError, match="repeatedly rejected"):
+                await tm.force_refresh(failed_token=tok_1)
+            assert refreshes == 1
+
+    async def test_force_refresh_does_not_resurrect_deleted_cache(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        now = 1_800_000_000.0
+        tok_0 = make_jwt({"exp": int(now) + 3600})
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=tok_0,
+                refresh_token="rt_0",
+                expires_at=int(now) + 3600,
+                refreshed_at=now,
+            ),
+        )
+        tm = TokenManager(cache_path=cache, refresh_token_seed=None, clock=lambda: now)
+        assert await tm.get_access_token() == tok_0
+
+        # Simulate external `x-search-mcp logout` deleting tokens.json
+        cache.unlink()
+        with pytest.raises(AuthExpiredError):
+            await tm.force_refresh(failed_token=tok_0)
+        assert not cache.exists()

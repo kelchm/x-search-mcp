@@ -11,7 +11,13 @@ import pytest
 
 from tests.conftest import make_jwt, sample_responses_payload
 from x_search_mcp import cli
-from x_search_mcp.auth import TokenManager, TokenState, write_token_file_atomic
+from x_search_mcp.auth import (
+    DeviceAuthorization,
+    TokenManager,
+    TokenState,
+    read_token_file,
+    write_token_file_atomic,
+)
 
 
 class TestStatusCLI:
@@ -122,6 +128,43 @@ class TestStatusCLI:
         assert "File present: yes" in out
         assert "Live billing check skipped/failed" in out
 
+    def test_status_reflects_refreshed_cache_after_live_billing_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.delenv("XAI_REFRESH_TOKEN_SEED", raising=False)
+        cache = tmp_path / "tokens.json"
+        now = int(time.time())
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": now - 600}),
+                refresh_token="rt_old",
+                expires_at=now - 600,
+                refreshed_at=float(now - 3600),
+            ),
+        )
+
+        async def fake_billing(self) -> dict[str, object]:
+            # Simulate proactive refresh updating cache during billing call
+            write_token_file_atomic(
+                self.cache_path,
+                TokenState(
+                    access_token=make_jwt({"email": "fresh@example.com", "exp": now + 3600}),
+                    refresh_token="rt_new",
+                    expires_at=now + 3600,
+                    refreshed_at=float(now),
+                ),
+            )
+            return {"accountStatus": "ACTIVE", "creditUsagePercent": 5.0}
+
+        monkeypatch.setattr(cli.TokenManager, "fetch_billing_status", fake_billing)
+        rc = cli.main(["status", "--json", "--token-file", str(cache)])
+        assert rc == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["access_token_valid"] is True
+        assert data["email"] == "fresh@example.com"
+        assert data["billing"]["account_status"] == "ACTIVE"
+
 
 class TestSearchCLI:
     def test_search_cli_json_and_text_output(
@@ -225,6 +268,99 @@ class TestSearchCLI:
         rc = cli.main(["logout", "--token-file", str(cache)])
         assert rc == 0
         assert "No token cache found" in capsys.readouterr().out
+
+    def test_logout_cli_removes_existing_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        write_token_file_atomic(
+            cache,
+            TokenState(access_token="at_1", refresh_token="rt_1", expires_at=int(time.time()) + 60),
+        )
+
+        async def fake_revoke(self) -> dict[str, object]:
+            self.cache_path.unlink(missing_ok=True)
+            return {
+                "cache_path": str(self.cache_path),
+                "existed": True,
+                "revoked_refresh_token": True,
+                "revoked_access_token": True,
+                "removed": True,
+                "warnings": [],
+            }
+
+        monkeypatch.setattr(cli.TokenManager, "revoke_and_clear", fake_revoke)
+        rc = cli.main(["logout", "--token-file", str(cache)])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "Revoked xAI OAuth token(s)." in out
+        assert "Removed local token cache" in out
+
+    def test_login_cli_writes_cache_and_print_seed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        now = int(time.time())
+
+        async def fake_start(self) -> DeviceAuthorization:
+            return DeviceAuthorization(
+                device_code="dc_1",
+                user_code="ABCD-1234",
+                verification_uri="https://auth.x.ai/device",
+                verification_uri_complete="https://auth.x.ai/device?user_code=ABCD-1234",
+                expires_in=600,
+                interval=1,
+            )
+
+        async def fake_poll(self, _auth: DeviceAuthorization) -> TokenState:
+            return TokenState(
+                access_token=make_jwt({"exp": now + 3600}),
+                refresh_token="rt_fresh_seed",
+                expires_at=now + 3600,
+                refreshed_at=float(now),
+            )
+
+        monkeypatch.setattr(cli.TokenManager, "start_device_flow", fake_start)
+        monkeypatch.setattr(cli.TokenManager, "poll_device_token", fake_poll)
+
+        rc_seed = cli.main(["login", "--no-open", "--print-seed", "--token-file", str(cache)])
+        assert rc_seed == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == "rt_fresh_seed"
+        assert "ABCD-1234" in captured.err
+        assert not cache.exists()
+
+        rc_save = cli.main(["login", "--no-open", "--token-file", str(cache)])
+        assert rc_save == 0
+        saved = read_token_file(cache)
+        assert saved is not None
+        assert saved.refresh_token == "rt_fresh_seed"
+
+    def test_login_cli_fails_fast_when_cache_unwritable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+
+        def fail_writable(self) -> None:
+            raise PermissionError("read-only dir")
+
+        def fail_if_called(self) -> DeviceAuthorization:
+            raise AssertionError("start_device_flow should not run when cache is unwritable")
+
+        monkeypatch.setattr(cli.TokenManager, "verify_cache_writable", fail_writable)
+        monkeypatch.setattr(cli.TokenManager, "start_device_flow", fail_if_called)
+
+        rc = cli.main(["login", "--no-open", "--token-file", str(cache)])
+        assert rc == 1
+        assert "not writable" in capsys.readouterr().err
+
+    def test_config_error_exits_cleanly_without_traceback(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setenv("XAI_BACKEND", "bogus")
+        rc = cli.main(["serve", "--transport", "stdio"])
+        assert rc == 1
+        assert "Unsupported XAI_BACKEND" in capsys.readouterr().err
 
     def test_sample_payload_helper_is_valid(self) -> None:
         assert sample_responses_payload()["model"] == "grok-4.3"

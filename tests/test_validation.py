@@ -74,6 +74,7 @@ class TestDateNormalization:
             (None, "2026-02-30"),  # invalid calendar day
             ("2026-05-01T00:00:00Z", None),  # timestamp instead of date
             ("not-a-date", None),
+            (None, "9999-12-31"),  # +1 day overflow
         ],
     )
     def test_invalid_or_inverted_dates_rejected(
@@ -220,6 +221,15 @@ class TestModelAndDepthResolution:
         preset = resolve_depth_preset("quick")
         cfg = resolve_model_config(preset=preset, model="grok-4.3", reasoning_effort="none")
         assert cfg.reasoning_effort == "none"
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["grok-4.6", "grok-4.7", "grok-4.20-0309-reasoning", "grok-4.20-multi-agent-0309"],
+    )
+    def test_models_supporting_xhigh_effort(self, model_id: str) -> None:
+        preset = resolve_depth_preset("deep")
+        cfg = resolve_model_config(preset=preset, model=model_id, reasoning_effort="xhigh")
+        assert cfg.reasoning_effort == "xhigh"
 
     def test_non_reasoning_model_omits_effort_by_default_and_rejects_explicit(self) -> None:
         cfg = resolve_model_config(

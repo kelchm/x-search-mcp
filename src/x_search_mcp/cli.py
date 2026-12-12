@@ -161,6 +161,17 @@ async def _run_login(args: argparse.Namespace) -> int:
     manager = TokenManager(cache_path=cache_path)
     out = sys.stderr if args.print_seed else sys.stdout
 
+    if not args.print_seed:
+        try:
+            manager.verify_cache_writable()
+        except OSError as exc:
+            print(
+                f"Error: Token cache path {cache_path} is not writable ({exc}). "
+                "Fix permissions or pass --token-file / --print-seed.",
+                file=sys.stderr,
+            )
+            return 1
+
     device_auth = await manager.start_device_flow()
     target_url = device_auth.verification_uri_complete or device_auth.verification_uri
 
@@ -214,16 +225,10 @@ def cmd_login(args: argparse.Namespace) -> int:
         return 1
 
 
-async def _run_status(args: argparse.Namespace) -> int:
-    cache_path = get_token_cache_path(args.token_file)
-    seed_set = get_refresh_token_seed() is not None
-    now = time.time()
-
-    status_data: dict[str, Any] = {
-        "token_file": str(cache_path),
+def _read_local_cache_status(cache_path: Path, *, now: float) -> tuple[dict[str, Any], str | None]:
+    info: dict[str, Any] = {
         "token_file_exists": cache_path.exists(),
         "token_file_mode": None,
-        "refresh_token_seed_configured": seed_set,
         "has_refresh_token": False,
         "has_seed_sha256": False,
         "access_token_expires_at": None,
@@ -232,38 +237,52 @@ async def _run_status(args: argparse.Namespace) -> int:
         "access_token_remaining_secs": None,
         "subject": None,
         "email": None,
+    }
+    if not info["token_file_exists"]:
+        return info, None
+
+    try:
+        mode = stat.S_IMODE(cache_path.stat().st_mode)
+        info["token_file_mode"] = f"{mode:04o}"
+    except OSError:
+        pass
+    try:
+        state = read_token_file(cache_path)
+    except AuthExpiredError as exc:
+        return info, str(exc)
+
+    if state is not None:
+        info["has_refresh_token"] = bool(state.refresh_token)
+        info["has_seed_sha256"] = bool(state.seed_sha256)
+        exp = state.effective_expires_at()
+        if exp > 0:
+            remaining = int(exp - now)
+            info["access_token_expires_at"] = exp
+            info["access_token_expires_utc"] = _format_utc(exp)
+            info["access_token_valid"] = remaining > 0
+            info["access_token_remaining_secs"] = remaining
+        claims = decode_jwt_payload(state.access_token)
+        if claims:
+            if isinstance(claims.get("sub"), str):
+                info["subject"] = claims["sub"]
+            if isinstance(claims.get("email"), str):
+                info["email"] = claims["email"]
+    return info, None
+
+
+async def _run_status(args: argparse.Namespace) -> int:
+    cache_path = get_token_cache_path(args.token_file)
+    seed_set = get_refresh_token_seed() is not None
+    now = time.time()
+
+    cache_info, cache_error = _read_local_cache_status(cache_path, now=now)
+    status_data: dict[str, Any] = {
+        "token_file": str(cache_path),
+        "refresh_token_seed_configured": seed_set,
+        **cache_info,
         "billing": None,
         "billing_error": None,
     }
-
-    cache_error: str | None = None
-    if cache_path.exists():
-        try:
-            mode = stat.S_IMODE(cache_path.stat().st_mode)
-            status_data["token_file_mode"] = f"{mode:04o}"
-        except OSError:
-            pass
-        try:
-            state = read_token_file(cache_path)
-        except AuthExpiredError as exc:
-            cache_error = str(exc)
-            state = None
-        if state is not None:
-            status_data["has_refresh_token"] = bool(state.refresh_token)
-            status_data["has_seed_sha256"] = bool(state.seed_sha256)
-            exp = state.effective_expires_at()
-            if exp > 0:
-                remaining = int(exp - now)
-                status_data["access_token_expires_at"] = exp
-                status_data["access_token_expires_utc"] = _format_utc(exp)
-                status_data["access_token_valid"] = remaining > 0
-                status_data["access_token_remaining_secs"] = remaining
-            claims = decode_jwt_payload(state.access_token)
-            if claims:
-                if isinstance(claims.get("sub"), str):
-                    status_data["subject"] = claims["sub"]
-                if isinstance(claims.get("email"), str):
-                    status_data["email"] = claims["email"]
 
     if cache_error:
         status_data["cache_error"] = cache_error
@@ -274,6 +293,10 @@ async def _run_status(args: argparse.Namespace) -> int:
         try:
             raw_billing = await manager.fetch_billing_status()
             status_data["billing"] = _summarize_billing(raw_billing)
+            # Re-read cache so output reflects any token refresh or seed bootstrap performed above.
+            refreshed_info, refreshed_error = _read_local_cache_status(cache_path, now=time.time())
+            if not refreshed_error:
+                status_data.update(refreshed_info)
         except AuthExpiredError as exc:
             status_data["billing_error"] = str(exc)
             live_auth_failed = True
@@ -403,6 +426,10 @@ async def _run_search(args: argparse.Namespace) -> int:
         return 0
 
     print(result["answer"])
+    if result.get("status"):
+        details = result.get("incomplete_details")
+        suffix = f" ({details})" if details else ""
+        print(f"\nWarning: response status={result['status']}{suffix}", file=sys.stderr)
     citations = result.get("citations") or []
     if citations:
         print("\nCitations:")
@@ -616,9 +643,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command is None:
-        return cmd_serve(args)
-    return int(args.func(args))
+    try:
+        if args.command is None:
+            return cmd_serve(args)
+        return int(args.func(args))
+    except (XSearchError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

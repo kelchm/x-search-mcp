@@ -62,17 +62,17 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "grok-4.6": ModelSpec(
         model_id="grok-4.6",
         supports_reasoning=True,
-        allowed_efforts=("low", "medium", "high"),
+        allowed_efforts=("low", "medium", "high", "xhigh"),
     ),
     "grok-4.7": ModelSpec(
         model_id="grok-4.7",
         supports_reasoning=True,
-        allowed_efforts=("low", "medium", "high"),
+        allowed_efforts=("low", "medium", "high", "xhigh"),
     ),
     "grok-4.20-0309-reasoning": ModelSpec(
         model_id="grok-4.20-0309-reasoning",
         supports_reasoning=True,
-        allowed_efforts=("low", "medium", "high"),
+        allowed_efforts=("low", "medium", "high", "xhigh"),
     ),
     "grok-4.20-0309-non-reasoning": ModelSpec(
         model_id="grok-4.20-0309-non-reasoning",
@@ -82,7 +82,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "grok-4.20-multi-agent-0309": ModelSpec(
         model_id="grok-4.20-multi-agent-0309",
         supports_reasoning=True,
-        allowed_efforts=("low", "medium", "high"),
+        allowed_efforts=("low", "medium", "high", "xhigh"),
     ),
 }
 
@@ -192,9 +192,25 @@ def get_http_port() -> int:
     return port
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return True if ``host`` refers to a local loopback interface."""
+    normalized = host.strip().lower().strip("[]")
+    return normalized in ("127.0.0.1", "localhost", "::1")
+
+
 def get_bearer_token() -> str | None:
-    """Return optional HTTP bearer token for standalone HTTP deployments."""
+    """Return optional HTTP bearer token for standalone HTTP deployments.
+
+    Strips leading/trailing whitespace (such as trailing newlines from mounted
+    Kubernetes secrets) and fails closed if set to whitespace-only.
+    """
     raw = os.getenv("X_SEARCH_MCP_BEARER_TOKEN")
     if raw is None or raw == "":
         return None
-    return raw
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(
+            "X_SEARCH_MCP_BEARER_TOKEN is set to whitespace-only; unset it to disable "
+            "Bearer auth or provide a non-empty token."
+        )
+    return cleaned

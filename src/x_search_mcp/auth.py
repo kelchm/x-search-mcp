@@ -13,11 +13,11 @@ import secrets
 import sys
 import time
 import urllib.parse
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 
@@ -40,6 +40,18 @@ from x_search_mcp.errors import AuthExpiredError, UntrustedEndpointError, Upstre
 logger = logging.getLogger(__name__)
 
 _UNSET = object()
+_T = TypeVar("_T")
+_VERIFICATION_URI_DOMAINS = ("x.ai", "grok.com", "x.com")
+_PROACTIVE_FALLBACK_MIN_REMAINING_SECS = 5.0
+
+
+def format_httpx_error(exc: httpx.HTTPError, *, include_timeout_hint: bool = False) -> str:
+    """Format an httpx exception cleanly even when ``str(exc)`` is empty (e.g. ReadTimeout)."""
+    detail = str(exc).strip()
+    base = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    if include_timeout_hint and isinstance(exc, httpx.TimeoutException):
+        return f"{base} (increase X_SEARCH_MCP_HTTP_TIMEOUT_SECS if needed)"
+    return base
 
 
 @dataclass(frozen=True)
@@ -65,6 +77,7 @@ class TokenState:
     refresh_token: str | None
     expires_at: int
     refreshed_at: float = 0.0
+    reactive_refreshed_at: float = 0.0
     token_type: str = "Bearer"
     scope: str | None = None
     seed_sha256: str | None = None
@@ -81,6 +94,8 @@ class TokenState:
             "expires_at": int(self.expires_at),
             "refreshed_at": float(self.refreshed_at),
         }
+        if self.reactive_refreshed_at > 0:
+            payload["reactive_refreshed_at"] = float(self.reactive_refreshed_at)
         if self.scope:
             payload["scope"] = self.scope
         if self.seed_sha256:
@@ -103,6 +118,11 @@ class TokenState:
             refreshed_at = float(raw_refreshed) if raw_refreshed is not None else 0.0
         except (TypeError, ValueError):
             refreshed_at = 0.0
+        raw_reactive = data.get("reactive_refreshed_at", 0.0)
+        try:
+            reactive_refreshed_at = float(raw_reactive) if raw_reactive is not None else 0.0
+        except (TypeError, ValueError):
+            reactive_refreshed_at = 0.0
         return cls(
             access_token=access_token if isinstance(access_token, str) and access_token else None,
             refresh_token=(
@@ -110,6 +130,7 @@ class TokenState:
             ),
             expires_at=expires_at,
             refreshed_at=refreshed_at,
+            reactive_refreshed_at=reactive_refreshed_at,
             token_type=str(data.get("token_type") or "Bearer"),
             scope=data.get("scope") if isinstance(data.get("scope"), str) else None,
             seed_sha256=(
@@ -122,9 +143,6 @@ def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-_VERIFICATION_URI_DOMAINS = ("x.ai", "grok.com", "x.com")
-
-
 def validate_xai_endpoint(
     url: str,
     *,
@@ -134,19 +152,19 @@ def validate_xai_endpoint(
     """Validate a URL is HTTPS on ``allowed_domains`` (default ``x.ai`` / ``*.x.ai``)."""
     if not isinstance(url, str) or not url.strip():
         raise UntrustedEndpointError(f"Invalid OAuth {label}: empty URL.")
-    parsed = urllib.parse.urlsplit(url.strip())
+    stripped = url.strip()
+    try:
+        parsed = urllib.parse.urlsplit(stripped)
+        port = parsed.port
+    except ValueError as exc:
+        raise UntrustedEndpointError(f"Malformed OAuth {label} {url!r}: {exc}") from exc
+
     if parsed.scheme.lower() != "https":
-        raise UntrustedEndpointError(
-            f"Refusing non-HTTPS OAuth {label}: {url!r}"
-        )
+        raise UntrustedEndpointError(f"Refusing non-HTTPS OAuth {label}: {url!r}")
     if parsed.username is not None or parsed.password is not None:
-        raise UntrustedEndpointError(
-            f"Refusing OAuth {label} containing userinfo: {url!r}"
-        )
-    if parsed.port not in (None, 443):
-        raise UntrustedEndpointError(
-            f"Refusing OAuth {label} with non-443 port: {url!r}"
-        )
+        raise UntrustedEndpointError(f"Refusing OAuth {label} containing userinfo: {url!r}")
+    if port not in (None, 443):
+        raise UntrustedEndpointError(f"Refusing OAuth {label} with non-443 port: {url!r}")
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host or not any(
         host == domain or host.endswith(f".{domain}") for domain in allowed_domains
@@ -155,7 +173,7 @@ def validate_xai_endpoint(
         raise UntrustedEndpointError(
             f"Refusing OAuth {label} on untrusted host {host!r} (must be {allowed_str}): {url!r}"
         )
-    return url.strip()
+    return stripped
 
 
 def decode_jwt_payload(token: str | None) -> dict[str, Any] | None:
@@ -191,14 +209,12 @@ def should_open_browser(*, no_open: bool = False) -> bool:
     """Return True when a local interactive desktop browser can be opened."""
     if no_open:
         return False
-    # Never attempt browser launch inside containers or Kubernetes pods.
     if (
         Path("/.dockerenv").exists()
         or Path("/run/.containerenv").exists()
         or os.getenv("KUBERNETES_SERVICE_HOST")
     ):
         return False
-    # Never attempt browser launch over SSH.
     if os.getenv("SSH_CONNECTION") or os.getenv("SSH_CLIENT") or os.getenv("SSH_TTY"):
         return False
     if sys.platform == "darwin":
@@ -221,7 +237,10 @@ async def discover_oauth_endpoints(http_client: httpx.AsyncClient) -> OAuthEndpo
     try:
         resp = await http_client.get(OAUTH_DISCOVERY_URL, timeout=15.0)
     except httpx.HTTPError as exc:
-        logger.debug("OIDC discovery network failure (%s); using fallback endpoints.", exc)
+        logger.debug(
+            "OIDC discovery network failure (%s); using fallback endpoints.",
+            format_httpx_error(exc),
+        )
         return OAuthEndpoints()
 
     if resp.status_code != 200:
@@ -281,13 +300,18 @@ def read_token_file(cache_path: Path) -> TokenState | None:
         raw = cache_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except (UnicodeDecodeError, OSError) as exc:
+        raise AuthExpiredError(
+            f"Unable to read token cache at {cache_path} ({type(exc).__name__}: {exc}). "
+            "Fix permissions or delete it and run `x-search-mcp login`."
+        ) from exc
     try:
         parsed = json.loads(raw)
         return TokenState.from_dict(parsed)
     except (json.JSONDecodeError, ValueError) as exc:
         raise AuthExpiredError(
             f"Token cache at {cache_path} is corrupted ({exc}). "
-            f"Delete it and run `x-search-mcp login`."
+            "Delete it and run `x-search-mcp login`."
         ) from exc
 
 
@@ -297,7 +321,10 @@ def _token_state_from_oauth_response(
     now: float,
     previous_refresh_token: str | None = None,
     seed_sha256: str | None = None,
+    reactive_refreshed_at: float = 0.0,
 ) -> TokenState:
+    if not isinstance(data, dict):
+        raise UpstreamAPIError("xAI OAuth token endpoint returned a non-object JSON payload.")
     access_token = data.get("access_token")
     if not isinstance(access_token, str) or not access_token:
         raise AuthExpiredError(
@@ -321,6 +348,7 @@ def _token_state_from_oauth_response(
         refresh_token=refresh_token,
         expires_at=expires_at,
         refreshed_at=now,
+        reactive_refreshed_at=reactive_refreshed_at,
         token_type=token_type,
         scope=scope,
         seed_sha256=seed_sha256,
@@ -350,8 +378,12 @@ class TokenManager:
         self._async_lock = asyncio.Lock()
         self._state: TokenState | None = None
         self._file_sig: tuple[int, int, int] | None = None
+        self._memory_ahead_of_disk = False
+        self._disk_sig_at_write_failure: tuple[int, int, int] | None = None
+        self._rejected_seed_sha256: str | None = None
         self._endpoints: OAuthEndpoints | None = None
         self._warned_unwritable = False
+        self._inflight_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def cache_path(self) -> Path:
@@ -374,7 +406,46 @@ class TokenManager:
             st = self.cache_path.stat()
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            raise AuthExpiredError(
+                f"Unable to stat token cache at {self.cache_path} ({type(exc).__name__}: {exc})."
+            ) from exc
         return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def verify_cache_writable(self) -> None:
+        """Verify token cache directory and lock file are writable before interactive login."""
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        probe = self.cache_path.parent / f".{self.cache_path.name}.{os.getpid()}.probe"
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.close(fd)
+        finally:
+            with suppress(OSError):
+                probe.unlink(missing_ok=True)
+
+    async def aclose(self) -> None:
+        """Drain any in-flight shielded token refresh/persist tasks before shutdown."""
+        while self._inflight_tasks:
+            pending = list(self._inflight_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _run_uninterruptible(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Execute a locked refresh+persist critical section in a shielded task.
+
+        Prevents caller cancellation (HTTP disconnect, request timeout) from
+        dropping a rotated refresh token between xAI consuming the old token and
+        persisting the new one to disk.
+        """
+        task: asyncio.Task[_T] = asyncio.create_task(coro)
+        self._inflight_tasks.add(task)
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            self._inflight_tasks.discard(done_task)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     @asynccontextmanager
     async def _http_client(self) -> AsyncIterator[httpx.AsyncClient]:
@@ -433,11 +504,16 @@ class TokenManager:
         try:
             write_token_file_atomic(self.cache_path, state)
             self._file_sig = self._stat_cache()
+            self._memory_ahead_of_disk = False
+            self._disk_sig_at_write_failure = None
             self._warned_unwritable = False
         except OSError as exc:
             if require_writable:
                 raise
-            self._file_sig = self._stat_cache()
+            sig = self._stat_cache()
+            self._file_sig = sig
+            self._memory_ahead_of_disk = True
+            self._disk_sig_at_write_failure = sig
             if not self._warned_unwritable:
                 logger.warning(
                     "Could not persist token cache to %s (%s); keeping rotated tokens "
@@ -447,11 +523,39 @@ class TokenManager:
                 )
                 self._warned_unwritable = True
 
+    def _resolve_effective_state(
+        self,
+        disk_state: TokenState | None,
+        current_sig: tuple[int, int, int] | None,
+    ) -> TokenState | None:
+        """Choose between disk state and newer in-memory state (when disk is unwritable).
+
+        If disk changed externally since a write failure (e.g. operator fixed
+        permissions and ran ``login``), disk becomes authoritative again. If the
+        file disappeared and memory was not ahead of disk (e.g. ``logout``),
+        returns ``None`` rather than resurrecting stale in-memory tokens.
+        """
+        if self._memory_ahead_of_disk and self._state is not None:
+            if current_sig == self._disk_sig_at_write_failure:
+                return self._state
+            self._memory_ahead_of_disk = False
+            self._disk_sig_at_write_failure = None
+
+        if disk_state is not None:
+            self._state = disk_state
+            self._file_sig = current_sig
+            return disk_state
+
+        self._state = None
+        self._file_sig = None
+        return None
+
     async def _exchange_refresh_token(
         self,
         refresh_token: str,
         *,
         seed_sha256: str | None,
+        reactive: bool = False,
     ) -> TokenState:
         async with self._http_client() as client:
             endpoints = await self._get_endpoints(client)
@@ -469,7 +573,7 @@ class TokenManager:
                 )
             except httpx.HTTPError as exc:
                 raise UpstreamAPIError(
-                    f"Failed to contact xAI OAuth token endpoint: {exc}"
+                    f"Failed to contact xAI OAuth token endpoint: {format_httpx_error(exc)}"
                 ) from exc
 
         if resp.status_code in (400, 401):
@@ -490,23 +594,119 @@ class TokenManager:
         except ValueError as exc:
             raise UpstreamAPIError("xAI OAuth token endpoint returned invalid JSON.") from exc
 
+        now = self._clock()
         return _token_state_from_oauth_response(
             body,
-            now=self._clock(),
+            now=now,
             previous_refresh_token=refresh_token,
             seed_sha256=seed_sha256,
+            reactive_refreshed_at=now if reactive else 0.0,
         )
 
     def _needs_seed_adoption(self, state: TokenState | None, seed: str | None) -> bool:
         if not seed:
             return False
         seed_hash = sha256_hex(seed)
-        return state is None or state.seed_sha256 != seed_hash
+        if state is not None and state.seed_sha256 == seed_hash:
+            return False
+        return not (state is not None and self._rejected_seed_sha256 == seed_hash)
 
     def _is_access_token_fresh(self, state: TokenState | None, now: float) -> bool:
         if state is None or not state.access_token:
             return False
         return now < (state.effective_expires_at() - self._proactive_leeway_secs)
+
+    def _has_usable_fallback(self, state: TokenState | None, now: float) -> bool:
+        if state is None:
+            return False
+        return bool(state.refresh_token) or (
+            bool(state.access_token) and now < state.effective_expires_at()
+        )
+
+    async def _try_adopt_seed(
+        self,
+        *,
+        seed: str,
+        fallback_state: TokenState | None,
+        now: float,
+    ) -> TokenState | None:
+        seed_hash = sha256_hex(seed)
+        try:
+            new_state = await self._exchange_refresh_token(seed, seed_sha256=seed_hash)
+        except AuthExpiredError:
+            if self._has_usable_fallback(fallback_state, now):
+                logger.warning(
+                    "Configured XAI_REFRESH_TOKEN_SEED was rejected by xAI; "
+                    "falling back to existing cached credentials at %s.",
+                    self.cache_path,
+                )
+                self._rejected_seed_sha256 = seed_hash
+                return None
+            raise
+        self._rejected_seed_sha256 = None
+        self._state = new_state
+        self._persist_best_effort(new_state)
+        return new_state
+
+    async def _get_access_token_locked(self) -> tuple[str, float]:
+        async with self._locked():
+            now = self._clock()
+            seed = self._get_seed()
+            current_sig = self._stat_cache()
+            disk_state = read_token_file(self.cache_path)
+            state = self._resolve_effective_state(disk_state, current_sig)
+
+            if self._needs_seed_adoption(state, seed):
+                assert seed is not None
+                adopted = await self._try_adopt_seed(
+                    seed=seed, fallback_state=state, now=now
+                )
+                if adopted is not None:
+                    assert adopted.access_token is not None
+                    return adopted.access_token, adopted.refreshed_at
+
+            if state is None:
+                raise AuthExpiredError(
+                    f"Not logged in (no token cache at {self.cache_path}). "
+                    "Run `x-search-mcp login`."
+                )
+
+            if self._is_access_token_fresh(state, now):
+                assert state.access_token is not None
+                return state.access_token, state.refreshed_at
+
+            if not state.refresh_token:
+                if state.access_token and now < state.effective_expires_at():
+                    return state.access_token, state.refreshed_at
+                raise AuthExpiredError(
+                    "Access token expired and no refresh token is stored. "
+                    "Run `x-search-mcp login`."
+                )
+
+            try:
+                new_state = await self._exchange_refresh_token(
+                    state.refresh_token,
+                    seed_sha256=state.seed_sha256,
+                )
+            except UpstreamAPIError as exc:
+                # Inside the proactive leeway window, keep using the still-valid
+                # access token if auth.x.ai hits a transient 5xx/network blip.
+                if (
+                    state.access_token
+                    and now < state.effective_expires_at() - _PROACTIVE_FALLBACK_MIN_REMAINING_SECS
+                ):
+                    logger.warning(
+                        "Proactive token refresh failed transiently (%s); using current "
+                        "non-expired access token.",
+                        exc,
+                    )
+                    return state.access_token, state.refreshed_at
+                raise
+
+            self._state = new_state
+            self._persist_best_effort(new_state)
+            assert new_state.access_token is not None
+            return new_state.access_token, new_state.refreshed_at
 
     async def get_access_token_with_meta(self) -> tuple[str, float]:
         """Return ``(access_token, refreshed_at)``, hot-reloading and refreshing as needed."""
@@ -524,57 +724,78 @@ class TokenManager:
                 assert self._state.access_token is not None
                 return self._state.access_token, self._state.refreshed_at
 
-        # Slow path: acquire cross-process flock, reload disk state, adopt seed or refresh.
+        return await self._run_uninterruptible(self._get_access_token_locked())
+
+    async def get_access_token(self) -> str:
+        token, _ = await self.get_access_token_with_meta()
+        return token
+
+    async def _force_refresh_locked(
+        self,
+        *,
+        failed_token: str,
+        failed_refreshed_at: float | None,
+    ) -> tuple[str, float]:
         async with self._locked():
             now = self._clock()
             seed = self._get_seed()
+            current_sig = self._stat_cache()
             disk_state = read_token_file(self.cache_path)
+            state = self._resolve_effective_state(disk_state, current_sig)
 
-            if self._needs_seed_adoption(disk_state, seed):
+            if self._needs_seed_adoption(state, seed):
                 assert seed is not None
-                seed_hash = sha256_hex(seed)
-                new_state = await self._exchange_refresh_token(seed, seed_sha256=seed_hash)
-                self._state = new_state
-                self._persist_best_effort(new_state)
-                assert new_state.access_token is not None
-                return new_state.access_token, new_state.refreshed_at
-
-            if disk_state is not None:
-                state = disk_state
-                self._state = state
-                self._file_sig = self._stat_cache()
-            elif self._warned_unwritable and self._state is not None:
-                state = self._state
-            else:
-                self._state = None
-                self._file_sig = None
-                raise AuthExpiredError(
-                    f"Not logged in (no token cache at {self.cache_path}). "
-                    "Run `x-search-mcp login`."
+                adopted = await self._try_adopt_seed(
+                    seed=seed, fallback_state=state, now=now
                 )
+                if adopted is not None:
+                    assert adopted.access_token is not None
+                    return adopted.access_token, adopted.refreshed_at
 
-            if self._is_access_token_fresh(state, now):
-                assert state.access_token is not None
-                return state.access_token, state.refreshed_at
+            if state is not None and state.access_token:
+                token_changed = state.access_token != failed_token
+                recently_refreshed_by_other = (
+                    state.refreshed_at > 0
+                    and (now - state.refreshed_at) < self._reactive_dedup_window_secs
+                    and (
+                        token_changed
+                        or (
+                            failed_refreshed_at is not None
+                            and state.refreshed_at > failed_refreshed_at
+                        )
+                    )
+                )
+                fresh_and_changed = token_changed and self._is_access_token_fresh(state, now)
+                if recently_refreshed_by_other or fresh_and_changed:
+                    return state.access_token, state.refreshed_at
 
-            if not state.refresh_token:
+                # If this exact token was already produced by a reactive 401 refresh
+                # within the dedup window, do not keep rotating on persistent 401s.
+                if (
+                    not token_changed
+                    and state.reactive_refreshed_at > 0
+                    and (now - state.reactive_refreshed_at) < self._reactive_dedup_window_secs
+                ):
+                    raise AuthExpiredError(
+                        "xAI repeatedly rejected a freshly refreshed access token (HTTP 401). "
+                        "Run `x-search-mcp login`."
+                    )
+
+            if state is None or not state.refresh_token:
                 raise AuthExpiredError(
-                    "Access token expired and no refresh token is stored. "
+                    "xAI returned HTTP 401 and no refresh token is available. "
                     "Run `x-search-mcp login`."
                 )
 
             new_state = await self._exchange_refresh_token(
                 state.refresh_token,
                 seed_sha256=state.seed_sha256,
+                reactive=True,
             )
             self._state = new_state
             self._persist_best_effort(new_state)
             assert new_state.access_token is not None
             return new_state.access_token, new_state.refreshed_at
-
-    async def get_access_token(self) -> str:
-        token, _ = await self.get_access_token_with_meta()
-        return token
 
     async def force_refresh(
         self,
@@ -586,63 +807,23 @@ class TokenManager:
 
         Skips a redundant refresh if another process already refreshed the cache
         recently (within ``reactive_dedup_window_secs``) or wrote a newer fresh
-        token (for example via ``x-search-mcp login``).
+        token (for example via ``x-search-mcp login``), and refuses to keep
+        rotating if the exact same token was already reactively refreshed within
+        the dedup window.
         """
-        async with self._locked():
-            now = self._clock()
-            seed = self._get_seed()
-            disk_state = read_token_file(self.cache_path)
-
-            if self._needs_seed_adoption(disk_state, seed):
-                assert seed is not None
-                new_state = await self._exchange_refresh_token(
-                    seed, seed_sha256=sha256_hex(seed)
-                )
-                self._state = new_state
-                self._persist_best_effort(new_state)
-                assert new_state.access_token is not None
-                return new_state.access_token, new_state.refreshed_at
-
-            if disk_state is not None and disk_state.access_token:
-                token_changed = disk_state.access_token != failed_token
-                recently_refreshed_by_other = (
-                    disk_state.refreshed_at > 0
-                    and (now - disk_state.refreshed_at) < self._reactive_dedup_window_secs
-                    and (
-                        token_changed
-                        or (
-                            failed_refreshed_at is not None
-                            and disk_state.refreshed_at > failed_refreshed_at
-                        )
-                    )
-                )
-                fresh_and_changed = token_changed and self._is_access_token_fresh(disk_state, now)
-                if recently_refreshed_by_other or fresh_and_changed:
-                    self._state = disk_state
-                    self._file_sig = self._stat_cache()
-                    return disk_state.access_token, disk_state.refreshed_at
-
-            state = disk_state if disk_state is not None else self._state
-            if state is None or not state.refresh_token:
-                raise AuthExpiredError(
-                    "xAI returned HTTP 401 and no refresh token is available. "
-                    "Run `x-search-mcp login`."
-                )
-
-            new_state = await self._exchange_refresh_token(
-                state.refresh_token,
-                seed_sha256=state.seed_sha256,
+        return await self._run_uninterruptible(
+            self._force_refresh_locked(
+                failed_token=failed_token,
+                failed_refreshed_at=failed_refreshed_at,
             )
-            self._state = new_state
-            self._persist_best_effort(new_state)
-            assert new_state.access_token is not None
-            return new_state.access_token, new_state.refreshed_at
+        )
 
     async def save_tokens(self, state: TokenState) -> None:
         """Persist freshly obtained tokens atomically under cross-process lock."""
         async with self._locked(require_writable=True):
             self._persist_best_effort(state, require_writable=True)
             self._state = state
+            self._rejected_seed_sha256 = None
 
     async def start_device_flow(self) -> DeviceAuthorization:
         """Initiate RFC 8628 device authorization against ``auth.x.ai``."""
@@ -664,7 +845,7 @@ class TokenManager:
                 )
             except httpx.HTTPError as exc:
                 raise UpstreamAPIError(
-                    f"Failed to start xAI device login flow: {exc}"
+                    f"Failed to start xAI device login flow: {format_httpx_error(exc)}"
                 ) from exc
 
         if resp.status_code != 200:
@@ -674,7 +855,17 @@ class TokenManager:
                 status_code=resp.status_code,
             )
 
-        body = resp.json()
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise UpstreamAPIError(
+                "xAI device authorization endpoint returned invalid JSON."
+            ) from exc
+        if not isinstance(body, dict):
+            raise UpstreamAPIError(
+                "xAI device authorization endpoint returned an unexpected non-object payload."
+            )
+
         device_code = body.get("device_code")
         user_code = body.get("user_code")
         verification_uri = body.get("verification_uri")
@@ -694,6 +885,13 @@ class TokenManager:
                 label="verification_uri_complete",
                 allowed_domains=_VERIFICATION_URI_DOMAINS,
             )
+        try:
+            expires_in = int(body.get("expires_in", 600))
+            interval = max(1, int(body.get("interval", 5)))
+        except (TypeError, ValueError) as exc:
+            raise UpstreamAPIError(
+                "xAI device authorization response contained non-numeric timing fields."
+            ) from exc
         return DeviceAuthorization(
             device_code=str(device_code),
             user_code=str(user_code),
@@ -701,8 +899,8 @@ class TokenManager:
             verification_uri_complete=(
                 str(verification_uri_complete) if verification_uri_complete else None
             ),
-            expires_in=int(body.get("expires_in", 600)),
-            interval=max(1, int(body.get("interval", 5))),
+            expires_in=expires_in,
+            interval=interval,
         )
 
     async def poll_device_token(
@@ -737,18 +935,35 @@ class TokenManager:
                         timeout=30.0,
                     )
                 except httpx.HTTPError as exc:
-                    raise UpstreamAPIError(
-                        f"Network error while polling xAI login status: {exc}"
-                    ) from exc
+                    # RFC 8628 §3.5: back off and retry transient transport errors until expiry.
+                    logger.warning(
+                        "Transient error polling xAI login status (%s); retrying.",
+                        format_httpx_error(exc),
+                    )
+                    interval = min(interval + 5, 30)
+                    continue
 
                 if resp.status_code == 200:
-                    body = resp.json()
+                    try:
+                        body = resp.json()
+                    except ValueError as exc:
+                        raise UpstreamAPIError(
+                            "xAI OAuth token endpoint returned invalid JSON during device login."
+                        ) from exc
                     env_seed = self._get_seed()
                     return _token_state_from_oauth_response(
                         body,
                         now=self._clock(),
                         seed_sha256=sha256_hex(env_seed) if env_seed else None,
                     )
+
+                if 500 <= resp.status_code < 600:
+                    logger.warning(
+                        "Transient HTTP %s polling xAI login status; retrying.",
+                        resp.status_code,
+                    )
+                    interval = min(interval + 5, 30)
+                    continue
 
                 err_code, err_desc = _extract_oauth_error_pair(resp)
                 if err_code == "authorization_pending":
@@ -769,7 +984,7 @@ class TokenManager:
                 )
 
     async def revoke_and_clear(self) -> dict[str, Any]:
-        """Best-effort token revocation via ``auth.x.ai`` and local cache removal."""
+        """Best-effort token revocation via ``auth.x.ai`` and local cache removal under lock."""
         result: dict[str, Any] = {
             "cache_path": str(self.cache_path),
             "existed": False,
@@ -779,58 +994,70 @@ class TokenManager:
             "warnings": [],
         }
 
-        state: TokenState | None = None
-        if self.cache_path.exists():
-            result["existed"] = True
-            try:
-                state = read_token_file(self.cache_path)
-            except AuthExpiredError as exc:
-                result["warnings"].append(str(exc))
-
-        if state is not None:
-            async with self._http_client() as client:
-                try:
-                    endpoints = await self._get_endpoints(client)
-                    revoke_url = validate_xai_endpoint(
-                        endpoints.revocation_endpoint, label="revocation_endpoint"
-                    )
-                except UntrustedEndpointError as exc:
-                    result["warnings"].append(str(exc))
-                    revoke_url = None
-
-                if revoke_url:
-                    for token_val, hint, field in (
-                        (state.refresh_token, "refresh_token", "revoked_refresh_token"),
-                        (state.access_token, "access_token", "revoked_access_token"),
-                    ):
-                        if not token_val:
-                            continue
-                        try:
-                            resp = await client.post(
-                                revoke_url,
-                                data={
-                                    "token": token_val,
-                                    "token_type_hint": hint,
-                                    "client_id": OAUTH_CLIENT_ID,
-                                },
-                                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                                timeout=15.0,
-                            )
-                            if 200 <= resp.status_code < 300:
-                                result[field] = True
-                            else:
-                                result["warnings"].append(
-                                    f"Revoking {hint} returned HTTP {resp.status_code}"
-                                )
-                        except httpx.HTTPError as exc:
-                            result["warnings"].append(f"Revoking {hint} failed: {exc}")
-
         async with self._locked():
+            state: TokenState | None = None
+            if self.cache_path.exists():
+                result["existed"] = True
+                try:
+                    state = read_token_file(self.cache_path)
+                except AuthExpiredError as exc:
+                    result["warnings"].append(str(exc))
+
+            if state is not None:
+                async with self._http_client() as client:
+                    try:
+                        endpoints = await self._get_endpoints(client)
+                        revoke_url = validate_xai_endpoint(
+                            endpoints.revocation_endpoint, label="revocation_endpoint"
+                        )
+                    except UntrustedEndpointError as exc:
+                        result["warnings"].append(str(exc))
+                        revoke_url = None
+
+                    if revoke_url:
+                        for token_val, hint, field in (
+                            (state.refresh_token, "refresh_token", "revoked_refresh_token"),
+                            (state.access_token, "access_token", "revoked_access_token"),
+                        ):
+                            if not token_val:
+                                continue
+                            try:
+                                resp = await client.post(
+                                    revoke_url,
+                                    data={
+                                        "token": token_val,
+                                        "token_type_hint": hint,
+                                        "client_id": OAUTH_CLIENT_ID,
+                                    },
+                                    headers={
+                                        "Content-Type": "application/x-www-form-urlencoded"
+                                    },
+                                    timeout=15.0,
+                                )
+                                if 200 <= resp.status_code < 300:
+                                    result[field] = True
+                                else:
+                                    result["warnings"].append(
+                                        f"Revoking {hint} returned HTTP {resp.status_code}"
+                                    )
+                            except httpx.HTTPError as exc:
+                                result["warnings"].append(
+                                    f"Revoking {hint} failed: {format_httpx_error(exc)}"
+                                )
+
             if self.cache_path.exists():
                 self.cache_path.unlink()
                 result["removed"] = True
             self._state = None
             self._file_sig = None
+            self._memory_ahead_of_disk = False
+            self._disk_sig_at_write_failure = None
+
+        if self._get_seed() is not None:
+            result["warnings"].append(
+                "XAI_REFRESH_TOKEN_SEED is still set in the environment and will "
+                "re-bootstrap credentials on next use unless unset."
+            )
 
         return result
 
@@ -843,14 +1070,24 @@ class TokenManager:
             **grok_shell_headers(),
         }
         async with self._http_client() as client:
-            resp = await client.get(XAI_BILLING_URL, headers=headers, timeout=20.0)
+            try:
+                resp = await client.get(XAI_BILLING_URL, headers=headers, timeout=20.0)
+            except httpx.HTTPError as exc:
+                raise UpstreamAPIError(
+                    f"Billing check network error: {format_httpx_error(exc)}"
+                ) from exc
             if resp.status_code == 401:
                 token, _ = await self.force_refresh(
                     failed_token=token,
                     failed_refreshed_at=refreshed_at,
                 )
                 headers["Authorization"] = f"Bearer {token}"
-                resp = await client.get(XAI_BILLING_URL, headers=headers, timeout=20.0)
+                try:
+                    resp = await client.get(XAI_BILLING_URL, headers=headers, timeout=20.0)
+                except httpx.HTTPError as exc:
+                    raise UpstreamAPIError(
+                        f"Billing check retry network error: {format_httpx_error(exc)}"
+                    ) from exc
 
         if resp.status_code == 401:
             raise AuthExpiredError(

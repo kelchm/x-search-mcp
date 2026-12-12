@@ -5,6 +5,8 @@ from __future__ import annotations
 import hmac
 import logging
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,10 +23,13 @@ from x_search_mcp import __version__
 from x_search_mcp.auth import TokenManager
 from x_search_mcp.client import XAIResponsesClient
 from x_search_mcp.config import (
+    get_backend,
     get_bearer_token,
     get_http_host,
     get_http_port,
+    get_http_timeout_secs,
     get_transport,
+    is_loopback_host,
 )
 from x_search_mcp.errors import AuthExpiredError, XSearchError
 
@@ -53,8 +58,11 @@ class BearerTokenMiddleware:
     """
 
     def __init__(self, app: ASGIApp, *, token: str) -> None:
+        cleaned = token.strip()
+        if not cleaned:
+            raise ValueError("Bearer token must be non-empty.")
         self.app = app
-        self._expected_bytes = token.encode("utf-8")
+        self._expected_bytes = cleaned.encode("utf-8")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -63,20 +71,20 @@ class BearerTokenMiddleware:
 
         path = scope.get("path", "")
         method = scope.get("method", "").upper()
-        if path == "/healthz" and method == "GET":
+        if path == "/healthz" and method in ("GET", "HEAD"):
             await self.app(scope, receive, send)
             return
 
-        auth_header = ""
+        auth_value = b""
         for name, value in scope.get("headers", ()):
             if name.lower() == b"authorization":
-                auth_header = value.decode("latin-1").strip()
+                auth_value = value.strip()
                 break
 
         authorized = False
-        parts = auth_header.split(None, 1)
-        if len(parts) == 2 and parts[0].lower() == "bearer":
-            provided = parts[1].strip().encode("utf-8")
+        parts = auth_value.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == b"bearer":
+            provided = parts[1].strip()
             authorized = hmac.compare_digest(provided, self._expected_bytes)
 
         if not authorized:
@@ -98,13 +106,22 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
     ``tools/list`` time — credentials are loaded lazily on tool invocation.
     """
     xai_client = client or XAIResponsesClient()
+
+    @asynccontextmanager
+    async def _lifespan(_server: FastMCP) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await xai_client.token_manager.aclose()
+
     mcp = FastMCP(
         name="x-search-mcp",
         version=__version__,
         instructions=SERVER_INSTRUCTIONS,
+        lifespan=_lifespan,
     )
 
-    @mcp.custom_route("/healthz", methods=["GET"])
+    @mcp.custom_route("/healthz", methods=["GET", "HEAD"])
     async def healthz(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"}, status_code=200)
 
@@ -196,17 +213,25 @@ def create_http_app(
     mcp: FastMCP | None = None,
     client: XAIResponsesClient | None = None,
     bearer_token: str | object | None = _UNSET,
+    host_origin_protection: Literal[False, True, "auto"] = False,
 ) -> Starlette:
     """Build the stateless Streamable HTTP ASGI application for MCP gateways/MCPHub.
 
     Key invariants:
     - ``stateless_http=True`` (no sticky sessions or stale ``mcp-session-id`` 404s)
     - Serves ``/mcp`` directly with ``redirect_slashes=False`` (zero 3xx redirects)
-    - Serves ``GET /healthz`` with HTTP 200 even when unauthenticated
+    - Serves ``GET/HEAD /healthz`` with HTTP 200 even when unauthenticated
     - Enforces HTTP 401 strictly for optional ``X_SEARCH_MCP_BEARER_TOKEN`` mismatch
+    - Enables Host/Origin DNS-rebinding protection when ``host_origin_protection="auto"``
+      (used automatically for loopback binds in ``run_server``)
     """
     server = mcp or create_mcp_server(client=client)
     resolved_token = get_bearer_token() if bearer_token is _UNSET else bearer_token
+    if isinstance(resolved_token, str):
+        stripped_token = resolved_token.strip()
+        if not stripped_token:
+            raise ValueError("bearer_token must not be whitespace-only.")
+        resolved_token = stripped_token
     middleware = (
         [Middleware(BearerTokenMiddleware, token=resolved_token)]
         if isinstance(resolved_token, str) and resolved_token
@@ -216,7 +241,7 @@ def create_http_app(
         path="/mcp",
         stateless_http=True,
         middleware=middleware,
-        host_origin_protection=False,
+        host_origin_protection=host_origin_protection,
     )
     app.router.redirect_slashes = False
     return app
@@ -242,8 +267,16 @@ def run_server(
             f"Unsupported transport {raw_transport!r}. Expected 'stdio' or 'http'."
         )
 
+    # Validate runtime config eagerly so misconfigurations fail fast at startup.
+    backend = get_backend()
+    timeout_secs = get_http_timeout_secs()
+
     token_manager = TokenManager(cache_path=token_cache)
-    xai_client = XAIResponsesClient(token_manager=token_manager)
+    xai_client = XAIResponsesClient(
+        token_manager=token_manager,
+        backend=backend,
+        timeout_secs=timeout_secs,
+    )
     mcp = create_mcp_server(client=xai_client)
 
     if raw_transport == "stdio":
@@ -252,7 +285,10 @@ def run_server(
 
     bind_host = host if host is not None else get_http_host()
     bind_port = port if port is not None else get_http_port()
-    app = create_http_app(mcp=mcp)
+    host_origin_protection: Literal[False, "auto"] = (
+        "auto" if is_loopback_host(bind_host) else False
+    )
+    app = create_http_app(mcp=mcp, host_origin_protection=host_origin_protection)
     logger.info(
         "Starting x-search-mcp stateless Streamable HTTP server on http://%s:%d/mcp",
         bind_host,
@@ -263,6 +299,6 @@ def run_server(
         host=bind_host,
         port=bind_port,
         lifespan="on",
-        timeout_graceful_shutdown=2,
+        timeout_graceful_shutdown=5,
         log_level="info",
     )

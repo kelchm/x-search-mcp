@@ -1472,6 +1472,8 @@ source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
     { name = "httpx" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
@@ -1483,8 +1485,10 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastmcp", specifier = ">=2.10" },
+    { name = "fastmcp", specifier = ">=4.2,<5" },
     { name = "httpx", specifier = ">=0.28" },
+    { name = "starlette", specifier = ">=0.46" },
+    { name = "uvicorn", specifier = ">=0.34" },
 ]
 
 [package.metadata.requires-dev]
