@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
 import re
+import time
 import urllib.parse
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -12,6 +16,7 @@ import httpx
 
 from x_search_mcp.auth import TokenManager, format_httpx_error
 from x_search_mcp.config import (
+    MODEL_SPECS,
     READ_THREAD_PRESET,
     XAI_API_RESPONSES_URL,
     XAI_PROXY_RESPONSES_URL,
@@ -19,6 +24,8 @@ from x_search_mcp.config import (
     SortMode,
     get_backend,
     get_http_timeout_secs,
+    get_max_concurrent_requests,
+    get_rate_limit_cooldown_secs,
     grok_shell_headers,
 )
 from x_search_mcp.errors import (
@@ -56,7 +63,10 @@ distinguishing firsthand reports from commentary or speculation.
 4. For each referenced post, report visible engagement/reply counts (likes, reposts, replies, \
 views) when present in tool output; never estimate or fabricate missing metrics.
 5. Never fabricate posts, handles, quotes, timestamps, or URLs. If no relevant posts \
-are found, state that explicitly.
+are found, state that explicitly. If X search tools fail or are rate-limited (e.g., HTTP 429 \
+or error code 1015) and zero posts are retrieved, report only the tool error and do not \
+speculate about general themes from outside knowledge. If only some sub-queries are \
+rate-limited while others succeed, note that briefly in one sentence.
 6. Return a complete, accurate, well-structured answer grounded directly in the retrieved posts.\
 """
 
@@ -71,10 +81,11 @@ quoted posts, replies, and (when image/video understanding is enabled) analyzed 
 to those posts. Never infer provenance, methodology, or external facts from author bios, \
 handles, or background knowledge. Keep any author bio metadata clearly separate from post \
 claims.
-3. If the post cannot be fetched or found, state that explicitly. Otherwise, if a focus \
-question is provided and the fetched thread (including analyzed media when enabled) does not \
-explicitly state the answer, reply explicitly with "Not stated in the fetched thread" rather \
-than speculating.
+3. If the post cannot be fetched or found, state that explicitly (if the fetch tool returns a \
+rate-limit/HTTP 429/error 1015 failure, report the tool error verbatim and do not guess). \
+Otherwise, if a focus question is provided and the fetched thread (including analyzed media \
+when enabled) does not explicitly state the answer, reply explicitly with "Not stated in the \
+fetched thread" rather than speculating.
 4. For every post cited, report @handle, UTC timestamp, visible engagement/reply counts \
 (only when present in tool output; never fabricate), and the exact \
 https://x.com/<handle>/status/<id> URL copied verbatim from tool results.
@@ -83,9 +94,35 @@ metadata; otherwise preserve raw https://t.co/... URLs verbatim without guessing
 6. Never fabricate posts, handles, quotes, timestamps, or URLs.\
 """
 
+logger = logging.getLogger(__name__)
+
 _SEARCH_TOOL_NAMES = frozenset(
     {"x_search", "x_keyword_search", "x_semantic_search", "x_thread_fetch", "x_user_search"}
 )
+
+_TOOL_RATE_LIMIT_RE = re.compile(
+    r"(?:"
+    r"error\s*code\s*:?\s*1015\b"
+    r"|\b(?:http|status)\s*429(?:\s+too\s+many\s+requests)?\b"
+    r"|\b429\s+too\s+many\s+requests\b"
+    r"|\brate[\s-]?limit(?:ing)?\s+errors?\b"
+    r"|\bdue\s+to\s+(?:an?\s+)?(?:api\s+)?rate[\s-]?limit(?:ing|ed|s)?\b"
+    r"|\b(?:returned|hit|encountered|failed)\b[^.\n]{0,40}"
+    r"\b(?:rate[\s-]?limit(?:ed|ing)?|429|too\s+many\s+requests|1015)\b"
+    r"|\b(?:all\s+(?:attempted\s+)?(?:x\s+)?searches|"
+    r"(?:high-engagement\s+)?keyword\s+search(?:es)?|"
+    r"semantic\s+search(?:es)?|"
+    r"x[\s_]?search\s+tools?|"
+    r"x_thread_fetch|"
+    r"(?:x\s+)?search\s+sub-queries)\s+(?:were|was|are)\s+rate[\s-]?limited\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_MAX_COOLDOWN_WAIT_SECS = 10.0
+_MAX_COOLDOWN_CAP_SECS = 60.0
+_DEFAULT_INTERNAL_RETRY_DELAY_SECS = 6.0
+_INTERNAL_RETRY_MAX_ELAPSED_SECS = 25.0
 
 _MARKDOWN_LINK_STATUS_URL_RE = re.compile(
     r"\]\(\s*https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/"
@@ -253,16 +290,26 @@ def _build_search_instructions(
     *,
     sort: SortMode,
     max_turns: int,
+    max_sub_queries: int,
     date_window: DateWindow | None,
 ) -> str:
     extra: list[str] = []
+    per_turn_cap = 2 if max_sub_queries <= 4 else 3
+    extra.append(
+        f"Search budget: run at most {max_sub_queries} total X search sub-queries across the "
+        f"entire request (at most {per_turn_cap} sub-queries per turn). Keep keyword queries "
+        "concise and focused rather than combining many unrelated topics or long OR/AND chains; "
+        "only issue follow-up searches if the first pass is sparse."
+    )
+
     if sort == "mixed":
         if max_turns >= 2:
             extra.append(
                 'Search strategy: mix high-engagement discovery (`mode: "Top"`) with recency '
-                '(`mode: "Latest"` or semantic search)—run at least one `Top` keyword search '
-                'alongside `Latest` so high-volume topics are not dominated by recent drive-by '
-                "reactions."
+                '(`mode: "Latest"` or semantic search)—start with at most one focused `Top` '
+                "keyword search and one semantic search, and run a `Latest` keyword search only "
+                "if recency matters or high-signal hits are still missing, so high-volume topics "
+                "are not dominated by recent drive-by reactions."
             )
         else:
             extra.append(
@@ -347,6 +394,7 @@ def parse_responses_payload(
     citations: list[str] = []
     seen_citations: set[str] = set()
     tool_calls: list[dict[str, Any]] = []
+    tool_output_rate_limited = False
 
     def _add_citation(url: Any) -> None:
         if isinstance(url, str):
@@ -386,6 +434,13 @@ def parse_responses_payload(
             if raw_args is not None:
                 entry["arguments"] = raw_args
             tool_calls.append(entry)
+            item_err = item.get("error")
+            if isinstance(item_err, str) and _TOOL_RATE_LIMIT_RE.search(item_err):
+                tool_output_rate_limited = True
+        elif item_type == "custom_tool_call_output":
+            raw_out = item.get("output")
+            if isinstance(raw_out, str) and _TOOL_RATE_LIMIT_RE.search(raw_out):
+                tool_output_rate_limited = True
 
     # Top-level citations (strings or dicts with "url")
     top_citations = data.get("citations")
@@ -409,11 +464,46 @@ def parse_responses_payload(
         fallback_handles_by_id=fallback_handles_by_id,
     )
 
-    usage_out = _parse_usage(data, tool_calls)
+    usage_out, server_reported_calls, inferred_search_calls = _parse_usage(data, tool_calls)
 
     model_value = data.get("model")
     if not isinstance(model_value, str) or not model_value.strip():
         model_value = resolved_model
+
+    # Detect internal xAI x_search/x_thread_fetch 429 (e.g. Cloudflare 1015) masked by HTTP 200.
+    has_rate_limit_signal = tool_output_rate_limited or bool(_TOOL_RATE_LIMIT_RE.search(answer))
+    no_successful_fetches = (
+        server_reported_calls in (None, 0)
+        and usage_out["x_posts_fetched"] in (None, 0)
+        and not citations
+    )
+    if inferred_search_calls > 0 and no_successful_fetches and has_rate_limit_signal:
+        raise RateLimitError(
+            "xAI internal X search tools returned rate-limit errors (HTTP 429 / error 1015) "
+            "and retrieved zero posts. Retry after a short pause.",
+            internal=True,
+        )
+
+    warnings: list[str] = []
+    model_spec = MODEL_SPECS.get(resolved_model)
+    is_multi_agent = model_spec.is_multi_agent if model_spec is not None else False
+    has_unbilled_calls = (
+        inferred_search_calls > 0
+        and not is_multi_agent
+        and (server_reported_calls is None or server_reported_calls < inferred_search_calls)
+    )
+    if has_unbilled_calls and has_rate_limit_signal:
+        if server_reported_calls is not None:
+            failed_count = inferred_search_calls - server_reported_calls
+            warnings.append(
+                f"partial_rate_limit: {failed_count} of {inferred_search_calls} internal X "
+                "search sub-queries did not complete (rate-limited); results may be incomplete."
+            )
+        else:
+            warnings.append(
+                "partial_rate_limit: some internal X search sub-queries were rate-limited; "
+                "results may be incomplete."
+            )
 
     result: dict[str, Any] = {
         "answer": answer,
@@ -422,6 +512,9 @@ def parse_responses_payload(
         "model": model_value,
         "usage": usage_out,
     }
+    if warnings:
+        result["degraded"] = True
+        result["warnings"] = warnings
     status = data.get("status")
     if isinstance(status, str) and status and status != "completed":
         result["status"] = status
@@ -443,7 +536,9 @@ def _as_int(value: Any) -> int | None:
     return None
 
 
-def _parse_usage(data: dict[str, Any], tool_calls: list[dict[str, Any]]) -> dict[str, Any]:
+def _parse_usage(
+    data: dict[str, Any], tool_calls: list[dict[str, Any]]
+) -> tuple[dict[str, Any], int | None, int]:
     raw_usage = data.get("usage")
     usage = raw_usage if isinstance(raw_usage, dict) else {}
 
@@ -481,14 +576,17 @@ def _parse_usage(data: dict[str, Any], tool_calls: list[dict[str, Any]]) -> dict
         1 for name in x_tool_names if name in _SEARCH_TOOL_NAMES or name.startswith("x_")
     )
 
-    x_search_calls = _first_int(
+    server_reported_search_calls = _first_int(
         usage.get("x_search_calls"),
         ss_usage.get("x_search_calls"),
         ss_usage.get("SERVER_SIDE_TOOL_X_SEARCH"),
         ss_usage.get("x_search"),
     )
-    if x_search_calls is None:
-        x_search_calls = inferred_search_calls
+    x_search_calls = (
+        server_reported_search_calls
+        if server_reported_search_calls is not None
+        else inferred_search_calls
+    )
 
     x_posts_fetched = _first_int(
         usage.get("x_posts_fetched"),
@@ -518,7 +616,7 @@ def _parse_usage(data: dict[str, Any], tool_calls: list[dict[str, Any]]) -> dict
     if isinstance(ticks, (int, float)) and not isinstance(ticks, bool):
         cost_usd_equiv = round(float(ticks) / 1e10, 6)
 
-    return {
+    usage_out = {
         "x_search_calls": x_search_calls,
         "x_posts_fetched": x_posts_fetched,
         "x_users_fetched": x_users_fetched,
@@ -528,6 +626,7 @@ def _parse_usage(data: dict[str, Any], tool_calls: list[dict[str, Any]]) -> dict
         "reasoning_tokens": reasoning_tokens,
         "cost_usd_equiv": cost_usd_equiv,
     }
+    return usage_out, server_reported_search_calls, inferred_search_calls
 
 
 def _extract_upstream_error(resp: httpx.Response) -> str:
@@ -550,6 +649,18 @@ def _extract_upstream_error(resp: httpx.Response) -> str:
     return resp.text.strip()[:500] or f"HTTP {resp.status_code}"
 
 
+def _parse_retry_after_secs(retry_after: str | None) -> float | None:
+    if not retry_after:
+        return None
+    try:
+        value = float(retry_after.strip())
+    except ValueError:
+        return None
+    if value <= 0 or not math.isfinite(value):
+        return None
+    return value
+
+
 class XAIResponsesClient:
     """Async client calling xAI's Responses API with ``x_search``."""
 
@@ -560,11 +671,23 @@ class XAIResponsesClient:
         backend: Backend | None = None,
         timeout_secs: float | None = None,
         http_client: httpx.AsyncClient | None = None,
+        max_concurrent: int | None = None,
+        rate_limit_cooldown_secs: float | None = None,
+        internal_retry_delay_secs: float = _DEFAULT_INTERNAL_RETRY_DELAY_SECS,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.token_manager = token_manager or TokenManager(http_client=http_client)
         self._explicit_backend = backend
         self._explicit_timeout_secs = timeout_secs
         self._external_http_client = http_client
+        self._explicit_max_concurrent = max_concurrent
+        self._explicit_cooldown_secs = rate_limit_cooldown_secs
+        self._internal_retry_delay_secs = max(0.0, float(internal_retry_delay_secs))
+        self._monotonic_clock = monotonic_clock
+        self._sleep_fn = sleep_fn
+        self._semaphore: asyncio.Semaphore | None = None
+        self._cooldown_until: float = 0.0
 
     def _resolve_backend(self) -> Backend:
         return self._explicit_backend if self._explicit_backend is not None else get_backend()
@@ -576,6 +699,134 @@ class XAIResponsesClient:
             else get_http_timeout_secs()
         )
         return httpx.Timeout(connect=15.0, read=read_timeout, write=30.0, pool=15.0)
+
+    def _resolve_max_concurrent(self) -> int:
+        if self._explicit_max_concurrent is not None:
+            if self._explicit_max_concurrent < 1:
+                raise ValueError("max_concurrent must be at least 1.")
+            return self._explicit_max_concurrent
+        return get_max_concurrent_requests()
+
+    def _resolve_cooldown_secs(self) -> float:
+        if self._explicit_cooldown_secs is not None:
+            if self._explicit_cooldown_secs < 0:
+                raise ValueError("rate_limit_cooldown_secs must be zero or greater.")
+            return self._explicit_cooldown_secs
+        return get_rate_limit_cooldown_secs()
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        if self._semaphore is None:
+            self._semaphore = asyncio.Semaphore(self._resolve_max_concurrent())
+        return self._semaphore
+
+    def _record_rate_limit(self, *, retry_after: str | None = None) -> None:
+        cooldown = self._resolve_cooldown_secs()
+        if cooldown <= 0:
+            return
+        parsed = _parse_retry_after_secs(retry_after)
+        effective = cooldown
+        if parsed is not None:
+            # Cap only the parsed upstream header so a longer configured cooldown is respected.
+            effective = max(cooldown, min(parsed, _MAX_COOLDOWN_CAP_SECS))
+        until = self._monotonic_clock() + effective
+        if until > self._cooldown_until:
+            self._cooldown_until = until
+
+    async def _wait_or_fail_cooldown(self, *, waited_so_far: float = 0.0) -> float:
+        """Wait for an active short cooldown (re-checking if extended) or fail fast."""
+        waited = waited_so_far
+        while True:
+            remaining = self._cooldown_until - self._monotonic_clock()
+            if remaining <= 0:
+                return waited
+            if waited + remaining <= _MAX_COOLDOWN_WAIT_SECS:
+                logger.info("Waiting %.1fs for xAI rate-limit cooldown to clear.", remaining)
+                await self._sleep_fn(remaining)
+                waited += remaining
+                continue
+            retry_secs = math.ceil(remaining)
+            raise RateLimitError(
+                f"xAI X search is in rate-limit cooldown after recent 429/1015 errors; "
+                f"retry in {retry_secs}s.",
+                retry_after=str(retry_secs),
+            )
+
+    async def _execute_and_parse(
+        self,
+        payload: dict[str, Any],
+        *,
+        resolved_model: str,
+        date_window: DateWindow | None = None,
+        fallback_handles_by_id: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        # Measure elapsed wall time from request entry so retry budgets stay inside client caps.
+        started = self._monotonic_clock()
+        cooldown_waited = 0.0
+
+        for attempt in range(2):
+            retry_delay: float | None = None
+
+            while True:
+                cooldown_waited = await self._wait_or_fail_cooldown(waited_so_far=cooldown_waited)
+                async with self._get_semaphore():
+                    # Re-check cooldown after acquiring a slot in case a prior in-flight
+                    # request tripped 429/1015 while we were queued; release slot before waiting.
+                    if self._cooldown_until - self._monotonic_clock() > 0:
+                        continue
+
+                    try:
+                        raw = await self._post_responses(payload, model=resolved_model)
+                    except RateLimitError as exc:
+                        self._record_rate_limit(retry_after=exc.retry_after)
+                        raise
+
+                    try:
+                        return parse_responses_payload(
+                            raw,
+                            resolved_model=resolved_model,
+                            date_window=date_window,
+                            fallback_handles_by_id=fallback_handles_by_id,
+                        )
+                    except RateLimitError as exc:
+                        if not exc.internal:
+                            self._record_rate_limit(retry_after=exc.retry_after)
+                            raise
+
+                        elapsed = self._monotonic_clock() - started
+                        cooldown_secs = self._resolve_cooldown_secs()
+                        candidate_delay = (
+                            min(self._internal_retry_delay_secs, cooldown_secs)
+                            if cooldown_secs > 0
+                            else self._internal_retry_delay_secs
+                        )
+                        if (
+                            attempt == 0
+                            and candidate_delay > 0
+                            and elapsed + candidate_delay <= _INTERNAL_RETRY_MAX_ELAPSED_SECS
+                        ):
+                            retry_delay = candidate_delay
+                            break
+
+                        self._record_rate_limit(retry_after=exc.retry_after)
+                        retry_hint = (
+                            str(math.ceil(cooldown_secs))
+                            if cooldown_secs > 0
+                            else exc.retry_after
+                        )
+                        raise RateLimitError(
+                            str(exc),
+                            retry_after=retry_hint,
+                            internal=True,
+                        ) from None
+
+            if retry_delay is not None:
+                logger.warning(
+                    "Internal xAI x_search rate limit on attempt 1; retrying once after %.1fs.",
+                    retry_delay,
+                )
+                await self._sleep_fn(retry_delay)
+
+        raise AssertionError("Unreachable: _execute_and_parse loop exited without returning")
 
     @asynccontextmanager
     async def _http_client(self) -> AsyncIterator[httpx.AsyncClient]:
@@ -709,6 +960,7 @@ class XAIResponsesClient:
         instructions = _build_search_instructions(
             sort=sort_mode,
             max_turns=resolved.max_turns,
+            max_sub_queries=resolved.max_sub_queries,
             date_window=date_window,
         )
         payload: dict[str, Any] = {
@@ -722,9 +974,8 @@ class XAIResponsesClient:
         if resolved.reasoning_effort is not None:
             payload["reasoning"] = {"effort": resolved.reasoning_effort}
 
-        raw = await self._post_responses(payload, model=resolved.model)
-        return parse_responses_payload(
-            raw,
+        return await self._execute_and_parse(
+            payload,
             resolved_model=resolved.model,
             date_window=date_window,
         )
@@ -787,14 +1038,13 @@ class XAIResponsesClient:
         if resolved.reasoning_effort is not None:
             payload["reasoning"] = {"effort": resolved.reasoning_effort}
 
-        raw = await self._post_responses(payload, model=resolved.model)
         fallback_handles = (
             {post_ref.status_id: post_ref.author_handle}
             if post_ref.author_handle
             else None
         )
-        return parse_responses_payload(
-            raw,
+        return await self._execute_and_parse(
+            payload,
             resolved_model=resolved.model,
             fallback_handles_by_id=fallback_handles,
         )

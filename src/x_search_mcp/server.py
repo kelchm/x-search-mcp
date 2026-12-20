@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import sys
+import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 
 import uvicorn
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -28,6 +30,9 @@ from x_search_mcp.config import (
     get_http_host,
     get_http_port,
     get_http_timeout_secs,
+    get_max_concurrent_requests,
+    get_progress_interval_secs,
+    get_rate_limit_cooldown_secs,
     get_transport,
     is_loopback_host,
 )
@@ -99,13 +104,65 @@ class BearerTokenMiddleware:
         await self.app(scope, receive, send)
 
 
-def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
+@asynccontextmanager
+async def _progress_heartbeat(
+    ctx: Context | None,
+    *,
+    interval_secs: float,
+    label: str,
+) -> AsyncIterator[None]:
+    """Emit periodic MCP ``notifications/progress`` ticks while waiting on xAI.
+
+    When the caller supplied ``_meta.progressToken``, ticks stream over SSE (even in
+    ``stateless_http=True`` mode), keeping reverse proxies alive and resetting client
+    deadlines that honor ``resetTimeoutOnProgress``. Without a token, FastMCP treats
+    ``report_progress`` as a no-op.
+    """
+    if ctx is None or interval_secs <= 0:
+        yield
+        return
+
+    started = time.monotonic()
+
+    async def _ticker() -> None:
+        step = 0
+        while True:
+            await asyncio.sleep(interval_secs)
+            step += 1
+            elapsed = int(time.monotonic() - started)
+            with suppress(Exception):
+                await ctx.report_progress(
+                    progress=float(step),
+                    total=None,
+                    message=f"{label} in progress ({elapsed}s)...",
+                )
+
+    task = asyncio.create_task(_ticker())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+def create_mcp_server(
+    *,
+    client: XAIResponsesClient | None = None,
+    progress_interval_secs: float | None = None,
+) -> FastMCP:
     """Construct a FastMCP server exposing exactly two read-only X tools.
 
     Never touches ``auth.x.ai`` or ``api.x.ai`` at creation, ``initialize``, or
     ``tools/list`` time — credentials are loaded lazily on tool invocation.
     """
     xai_client = client or XAIResponsesClient()
+    if progress_interval_secs is not None:
+        if progress_interval_secs < 0:
+            raise ValueError("progress_interval_secs must be zero or greater.")
+        resolved_progress_interval = progress_interval_secs
+    else:
+        resolved_progress_interval = get_progress_interval_secs()
 
     @asynccontextmanager
     async def _lifespan(_server: FastMCP) -> AsyncIterator[None]:
@@ -138,16 +195,21 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
         enable_video_understanding: bool = False,
         model: str | None = None,
         max_turns: int | None = None,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Search public X posts via xAI's x_search tool.
 
+        Keep each query focused on a single topic or angle rather than packing many
+        unrelated topics into one prompt—focused queries yield higher recall and avoid
+        triggering upstream X search rate limits.
+
         Args:
             query: Search query or research question about public X posts.
-            depth: Search depth preset: ``quick`` (grok-4.3, low, 2 turns),
-                ``standard`` (grok-4.3, medium, 4 turns), or ``deep`` (grok-4.7, high, 6 turns).
-            sort: Search mode guidance: ``mixed`` (default; combines ``Top`` and ``Latest``
-                searches when ``max_turns >= 2``, or prefers ``Top`` with 1 turn), ``top``
-                (high-engagement posts), or ``latest`` (most recent chronological posts).
+            depth: Search depth preset: ``quick`` (grok-4.5, low, 2 turns),
+                ``standard`` (grok-4.5, medium, 3 turns), or ``deep`` (grok-4.5, high, 5 turns).
+            sort: Search mode guidance: ``mixed`` (default; combines ``Top`` keyword and
+                semantic/``Latest`` discovery when ``max_turns >= 2``, or prefers ``Top`` with
+                1 turn), ``top`` (high-engagement posts), or ``latest`` (most recent posts).
             allowed_x_handles: Optional allowlist of up to 20 X handles (with or without ``@``).
                 Cannot be combined with ``excluded_x_handles``.
             excluded_x_handles: Optional denylist of up to 20 X handles (with or without ``@``).
@@ -157,23 +219,28 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
                 exclusive ``+1 day`` when sent to xAI.
             enable_image_understanding: Enable image analysis on returned posts.
             enable_video_understanding: Enable video analysis on returned posts.
-            model: Optional xAI model override (e.g., ``grok-4.3``, ``grok-4.7``).
+            model: Optional xAI model override (e.g., ``grok-4.5``, ``grok-4.3``, ``grok-4.7``).
             max_turns: Optional server-side search turn budget (1..12).
         """
         try:
-            return await xai_client.x_search(
-                query=query,
-                depth=depth,
-                sort=sort,
-                allowed_x_handles=allowed_x_handles,
-                excluded_x_handles=excluded_x_handles,
-                from_date=from_date,
-                to_date=to_date,
-                enable_image_understanding=enable_image_understanding,
-                enable_video_understanding=enable_video_understanding,
-                model=model,
-                max_turns=max_turns,
-            )
+            async with _progress_heartbeat(
+                ctx,
+                interval_secs=resolved_progress_interval,
+                label=f"x_search ({depth})",
+            ):
+                return await xai_client.x_search(
+                    query=query,
+                    depth=depth,
+                    sort=sort,
+                    allowed_x_handles=allowed_x_handles,
+                    excluded_x_handles=excluded_x_handles,
+                    from_date=from_date,
+                    to_date=to_date,
+                    enable_image_understanding=enable_image_understanding,
+                    enable_video_understanding=enable_video_understanding,
+                    model=model,
+                    max_turns=max_turns,
+                )
         except AuthExpiredError as exc:
             # Surface upstream auth expiry as an MCP tool error over HTTP 200 (never HTTP 401).
             raise ToolError(str(exc)) from None
@@ -187,6 +254,7 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
         enable_image_understanding: bool = False,
         enable_video_understanding: bool = False,
         model: str | None = None,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Extract a specific X post along with parent posts, quoted posts, and key replies.
 
@@ -203,13 +271,18 @@ def create_mcp_server(*, client: XAIResponsesClient | None = None) -> FastMCP:
             model: Optional xAI model override (default ``grok-4.3``).
         """
         try:
-            return await xai_client.x_read_thread(
-                post_url_or_id=post_url_or_id,
-                question=question,
-                enable_image_understanding=enable_image_understanding,
-                enable_video_understanding=enable_video_understanding,
-                model=model,
-            )
+            async with _progress_heartbeat(
+                ctx,
+                interval_secs=resolved_progress_interval,
+                label="x_read_thread",
+            ):
+                return await xai_client.x_read_thread(
+                    post_url_or_id=post_url_or_id,
+                    question=question,
+                    enable_image_understanding=enable_image_understanding,
+                    enable_video_understanding=enable_video_understanding,
+                    model=model,
+                )
         except AuthExpiredError as exc:
             raise ToolError(str(exc)) from None
         except XSearchError as exc:
@@ -280,14 +353,19 @@ def run_server(
     # Validate runtime config eagerly so misconfigurations fail fast at startup.
     backend = get_backend()
     timeout_secs = get_http_timeout_secs()
+    max_concurrent = get_max_concurrent_requests()
+    cooldown_secs = get_rate_limit_cooldown_secs()
+    progress_interval = get_progress_interval_secs()
 
     token_manager = TokenManager(cache_path=token_cache)
     xai_client = XAIResponsesClient(
         token_manager=token_manager,
         backend=backend,
         timeout_secs=timeout_secs,
+        max_concurrent=max_concurrent,
+        rate_limit_cooldown_secs=cooldown_secs,
     )
-    mcp = create_mcp_server(client=xai_client)
+    mcp = create_mcp_server(client=xai_client, progress_interval_secs=progress_interval)
 
     if raw_transport == "stdio":
         mcp.run(transport="stdio", show_banner=False)
