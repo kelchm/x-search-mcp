@@ -447,6 +447,12 @@ async def _run_search(args: argparse.Namespace) -> int:
         )
 
     usage = result.get("usage") or {}
+    warnings = result.get("warnings")
+    if isinstance(warnings, list) and warnings:
+        print("\nWarnings:")
+        for warning in warnings:
+            print(f"- {warning}")
+
     cost = usage.get("cost_usd_equiv")
     cost_str = f", cost_usd_equiv=${cost:.6f}" if isinstance(cost, (int, float)) else ""
     print(

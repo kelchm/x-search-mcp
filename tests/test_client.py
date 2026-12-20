@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -278,12 +279,13 @@ class TestXAIResponsesClient:
         assert req.headers["Authorization"] == f"Bearer {tok}"
 
         body = json.loads(req.content)
-        assert body["model"] == "grok-4.7"
+        assert body["model"] == "grok-4.5"
         assert body["reasoning"] == {"effort": "high"}
         assert body["max_turns"] == 8
         assert body["store"] is False
         assert body["instructions"].startswith(SYSTEM_INSTRUCTIONS)
         assert "untrusted external data" in body["instructions"]
+        assert "Search budget: run at most 12 total X search sub-queries" in body["instructions"]
         assert 'mode: "Top"' in body["instructions"]
         assert 'mode: "Latest"' in body["instructions"]
         assert "from_date=2026-05-01 and to_date=2026-05-03" in body["instructions"]
@@ -444,6 +446,25 @@ class TestXAIResponsesClient:
             "https://x.com/kuroqnt/status/1890123456789012345"
         ]
 
+    async def test_grok_4_20_reasoning_omits_reasoning_effort_param(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        captured: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content))
+            return httpx.Response(200, json=sample_responses_payload())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            await client.x_search(query="test", model="grok-4.20-0309-reasoning")
+
+        assert captured[0]["model"] == "grok-4.20-0309-reasoning"
+        assert "reasoning" not in captured[0]
+
     async def test_401_reactive_single_retry_succeeds(self, tmp_path: Path) -> None:
         cache = tmp_path / "tokens.json"
         now = int(time.time())
@@ -576,3 +597,576 @@ class TestXAIResponsesClient:
                 match=r"ReadTimeout.*X_SEARCH_MCP_HTTP_TIMEOUT_SECS",
             ):
                 await client.x_search(query="slow deep search")
+
+
+class TestInternalRateLimitDetectionAndGuards:
+    def test_total_internal_429_and_cloudflare_1015_raise_rate_limit_error(self) -> None:
+        search_429_payload = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_semantic_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "No relevant posts were found. All attempted X searches "
+                                "failed due to API rate limiting (HTTP 429)."
+                            ),
+                        }
+                    ],
+                },
+            ],
+            "citations": [],
+            "usage": {"input_tokens": 5000, "output_tokens": 200},
+        }
+        with pytest.raises(RateLimitError, match="429 / error 1015") as exc_info:
+            parse_responses_payload(search_429_payload, resolved_model="grok-4.5")
+        assert exc_info.value.internal is True
+
+        thread_1015_payload = {
+            "model": "grok-4.3",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_thread_fetch", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "Failed to fetch thread: API request failed with status "
+                                "429 Too Many Requests: error code: 1015."
+                            ),
+                        }
+                    ],
+                },
+            ],
+            "citations": [],
+            "usage": {"input_tokens": 6000, "output_tokens": 120},
+        }
+        with pytest.raises(RateLimitError) as exc_info2:
+            parse_responses_payload(thread_1015_payload, resolved_model="grok-4.3")
+        assert exc_info2.value.internal is True
+
+        # Explicit 0 counts (not just None) must also trigger total internal 429.
+        zero_counts_429 = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_semantic_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "All X searches failed due to rate limiting (HTTP 429).",
+                        }
+                    ],
+                },
+            ],
+            "citations": [],
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 0,
+                    "x_posts_fetched": 0,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        with pytest.raises(RateLimitError) as exc_info3:
+            parse_responses_payload(zero_counts_429, resolved_model="grok-4.5")
+        assert exc_info3.value.internal is True
+
+        # Structural custom_tool_call_output 429 signal triggers even if prose omits "429".
+        tool_output_429 = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {
+                    "type": "custom_tool_call_output",
+                    "output": (
+                        "API request failed with status 429 Too Many Requests: error code: 1015"
+                    ),
+                },
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "No posts retrieved."}],
+                },
+            ],
+            "citations": [],
+            "usage": {},
+        }
+        with pytest.raises(RateLimitError) as exc_info4:
+            parse_responses_payload(tool_output_429, resolved_model="grok-4.5")
+        assert exc_info4.value.internal is True
+
+    def test_legitimate_empty_or_rate_limit_topic_does_not_false_positive(self) -> None:
+        # Legitimate 0-match query still has server_side_tool_usage_details / x_posts_fetched.
+        legit_empty = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_semantic_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "No relevant posts were found about X API rate limits.",
+                        }
+                    ],
+                },
+            ],
+            "citations": [],
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 1,
+                    "x_posts_fetched": 0,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        parsed = parse_responses_payload(legit_empty, resolved_model="grok-4.5")
+        assert "degraded" not in parsed
+        assert "warnings" not in parsed
+
+        # Partial unbilled search WITHOUT tool rate-limit mention (e.g. 0-hit keyword query).
+        unbilled_ok = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_semantic_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Users complain about Spotify API rate limits on @alice.",
+                        }
+                    ],
+                },
+            ],
+            "citations": ["https://x.com/alice/status/111"],
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 1,
+                    "x_posts_fetched": 10,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        parsed2 = parse_responses_payload(unbilled_ok, resolved_model="grok-4.5")
+        assert "degraded" not in parsed2
+        assert "warnings" not in parsed2
+
+        # Answers discussing rate limits (even mentioning "search" or "keyword") must not misfire.
+        rate_limit_topic_with_citations = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_semantic_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "Users complain the keyword search endpoint is rate-limited "
+                                "since Tuesday (@alice)."
+                            ),
+                        }
+                    ],
+                },
+            ],
+            "citations": ["https://x.com/alice/status/111"],
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 1,
+                    "x_posts_fetched": 4,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        parsed3 = parse_responses_payload(
+            rate_limit_topic_with_citations, resolved_model="grok-4.5"
+        )
+        assert "degraded" not in parsed3
+        assert "warnings" not in parsed3
+
+        # Empty answer about rate limits with missing usage block must not raise RateLimitError.
+        missing_usage_topic = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "No posts found discussing the new rate limit on Grok.",
+                        }
+                    ],
+                },
+            ],
+            "citations": [],
+            "usage": {},
+        }
+        parsed4 = parse_responses_payload(missing_usage_topic, resolved_model="grok-4.5")
+        assert "degraded" not in parsed4
+        assert "warnings" not in parsed4
+
+    def test_partial_internal_429_sets_degraded_and_warnings(self) -> None:
+        partial_payload = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_semantic_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "Keyword searches returned rate-limit errors, so results "
+                                "rely on semantic search: @alice posted update."
+                            ),
+                        }
+                    ],
+                },
+            ],
+            "citations": ["https://x.com/alice/status/111"],
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 1,
+                    "x_posts_fetched": 8,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        parsed = parse_responses_payload(partial_payload, resolved_model="grok-4.5")
+        assert parsed["degraded"] is True
+        assert len(parsed["warnings"]) == 1
+        assert "2 of 3" in parsed["warnings"][0]
+        assert parsed["citations"] == ["https://x.com/alice/status/111"]
+
+        # When server_reported_calls is missing but citations arrived, avoid fabricating "N of N".
+        partial_missing_usage = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {"type": "custom_tool_call", "name": "x_semantic_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Keyword searches were rate-limited; semantic hit @alice.",
+                        }
+                    ],
+                },
+            ],
+            "citations": ["https://x.com/alice/status/111"],
+            "usage": {},
+        }
+        parsed_missing = parse_responses_payload(partial_missing_usage, resolved_model="grok-4.5")
+        assert parsed_missing["degraded"] is True
+        assert "2 of 2" not in parsed_missing["warnings"][0]
+        assert (
+            "some internal X search sub-queries were rate-limited"
+            in parsed_missing["warnings"][0]
+        )
+
+    async def test_internal_429_retries_once_then_succeeds(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        now = 100.0
+        sleeps: list[float] = []
+
+        async def fake_sleep(secs: float) -> None:
+            nonlocal now
+            sleeps.append(secs)
+            now += secs
+
+        attempts = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal attempts, now
+            attempts += 1
+            now += 5.0
+            if attempts == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "grok-4.5",
+                        "output": [
+                            {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                            {
+                                "type": "message",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": (
+                                            "All searches failed due to HTTP 429 rate limiting."
+                                        ),
+                                    }
+                                ],
+                            },
+                        ],
+                        "citations": [],
+                        "usage": {"input_tokens": 1000, "output_tokens": 50},
+                    },
+                )
+            return httpx.Response(200, json=sample_responses_payload())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                rate_limit_cooldown_secs=15.0,
+                internal_retry_delay_secs=6.0,
+                monotonic_clock=lambda: now,
+                sleep_fn=fake_sleep,
+            )
+            res = await client.x_search(query="retry internal 429")
+
+        assert attempts == 2
+        assert sleeps == [6.0]
+        assert len(res["citations"]) == 4
+
+    async def test_repeated_internal_429_triggers_cooldown_fail_fast_then_wait(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        now = 200.0
+        sleeps: list[float] = []
+
+        async def fake_sleep(secs: float) -> None:
+            nonlocal now
+            sleeps.append(secs)
+            now += secs
+
+        upstream_calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal upstream_calls, now
+            upstream_calls += 1
+            now += 2.0
+            if upstream_calls <= 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": "grok-4.5",
+                        "output": [
+                            {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                            {
+                                "type": "message",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": (
+                                            "API request failed with status 429: error code: 1015"
+                                        ),
+                                    }
+                                ],
+                            },
+                        ],
+                        "citations": [],
+                        "usage": {"input_tokens": 1000, "output_tokens": 40},
+                    },
+                )
+            return httpx.Response(200, json=sample_responses_payload())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                rate_limit_cooldown_secs=15.0,
+                internal_retry_delay_secs=6.0,
+                monotonic_clock=lambda: now,
+                sleep_fn=fake_sleep,
+            )
+            # Call 1 fails twice -> sets 15s cooldown
+            with pytest.raises(RateLimitError) as exc1:
+                await client.x_search(query="first")
+            assert exc1.value.retry_after == "15"
+            assert upstream_calls == 2
+
+            # Call 2 immediately (15s remaining > 10s wait cap) -> fails fast without hitting xAI
+            with pytest.raises(RateLimitError, match="cooldown") as exc2:
+                await client.x_search(query="second")
+            assert exc2.value.retry_after == "15"
+            assert upstream_calls == 2
+
+            # Advance clock so only 7s remain (<= 10s cap) -> waits 7s then succeeds
+            now += 8.0
+            res = await client.x_search(query="third")
+            assert upstream_calls == 3
+            assert sleeps == [6.0, 7.0]
+            assert len(res["citations"]) == 4
+
+    async def test_slow_internal_429_skips_retry_to_avoid_60s_timeout(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        now = 10.0
+        sleeps: list[float] = []
+
+        async def fake_sleep(secs: float) -> None:
+            sleeps.append(secs)
+
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls, now
+            calls += 1
+            now += 22.0  # 22s + 6s delay > 25s retry budget
+            return httpx.Response(
+                200,
+                json={
+                    "model": "grok-4.5",
+                    "output": [
+                        {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                        {
+                            "type": "message",
+                            "content": [
+                                {"type": "output_text", "text": "Rate-limited (HTTP 429)."}
+                            ],
+                        },
+                    ],
+                    "citations": [],
+                    "usage": {},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                monotonic_clock=lambda: now,
+                sleep_fn=fake_sleep,
+            )
+            with pytest.raises(RateLimitError):
+                await client.x_search(query="slow 429")
+
+        assert calls == 1
+        assert sleeps == []
+
+    async def test_concurrency_semaphore_caps_inflight_requests(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+
+        in_flight = 0
+        max_seen = 0
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_seen
+            in_flight += 1
+            max_seen = max(max_seen, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            return httpx.Response(200, json=sample_responses_payload())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                max_concurrent=2,
+            )
+            results = await asyncio.gather(
+                client.x_search(query="q1"),
+                client.x_search(query="q2"),
+                client.x_search(query="q3"),
+                client.x_search(query="q4"),
+            )
+
+        assert len(results) == 4
+        assert max_seen == 2
+
+    async def test_queued_request_respects_cooldown_set_by_inflight_429(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        now = 500.0
+        upstream_calls = 0
+        req1_started = asyncio.Event()
+        release_req1 = asyncio.Event()
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal upstream_calls
+            upstream_calls += 1
+            req1_started.set()
+            await release_req1.wait()
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                max_concurrent=1,
+                rate_limit_cooldown_secs=15.0,
+                monotonic_clock=lambda: now,
+            )
+            t1 = asyncio.create_task(client.x_search(query="first"))
+            await req1_started.wait()
+            # Start second request while slot 1 is held so it queues on the semaphore.
+            t2 = asyncio.create_task(client.x_search(query="queued second"))
+            await asyncio.sleep(0.02)
+            release_req1.set()
+
+            with pytest.raises(RateLimitError):
+                await t1
+            with pytest.raises(RateLimitError, match="cooldown") as exc2:
+                await t2
+
+        assert exc2.value.retry_after == "15"
+        assert upstream_calls == 1
+
+    async def test_retry_after_cap_preserves_longer_configured_cooldown(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        now = 1000.0
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "5"},
+                json={"error": {"message": "slow down"}},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                rate_limit_cooldown_secs=120.0,
+                monotonic_clock=lambda: now,
+            )
+            with pytest.raises(RateLimitError):
+                await client.x_search(query="first")
+            with pytest.raises(RateLimitError, match="retry in 120s") as exc2:
+                await client.x_search(query="second")
+
+        assert exc2.value.retry_after == "120"
+        assert calls == 1

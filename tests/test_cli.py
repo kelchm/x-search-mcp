@@ -196,7 +196,9 @@ class TestSearchCLI:
                 "answer": "FastMCP 4 shipped.",
                 "citations": ["https://x.com/alice/status/111"],
                 "tool_calls": [{"name": "x_keyword_search"}],
-                "model": "grok-4.3",
+                "model": "grok-4.5",
+                "degraded": True,
+                "warnings": ["partial_rate_limit: 1 of 2 internal X search sub-queries failed."],
                 "date_window_utc": {
                     "from": "2026-05-01",
                     "to_inclusive": "2026-05-02",
@@ -265,6 +267,8 @@ class TestSearchCLI:
         out = capsys.readouterr().out
         assert "FastMCP 4 shipped." in out
         assert "https://x.com/alice/status/111" in out
+        assert "Warnings:" in out
+        assert "partial_rate_limit:" in out
         assert "cost_usd_equiv=$0.000123" in out
 
     def test_logout_cli_missing_cache(

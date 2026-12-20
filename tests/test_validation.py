@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from x_search_mcp.config import READ_THREAD_PRESET, SUPPORTED_MODELS
+from x_search_mcp.config import (
+    READ_THREAD_PRESET,
+    SUPPORTED_MODELS,
+    get_max_concurrent_requests,
+    get_progress_interval_secs,
+    get_rate_limit_cooldown_secs,
+)
 from x_search_mcp.errors import ValidationError
 from x_search_mcp.validation import (
     parse_post_url_or_id,
@@ -191,28 +197,41 @@ class TestPostUrlParsing:
 
 class TestModelAndDepthResolution:
     @pytest.mark.parametrize(
-        ("depth", "expected_model", "expected_effort", "expected_turns"),
+        ("depth", "expected_model", "expected_effort", "expected_turns", "expected_sub_queries"),
         [
-            ("quick", "grok-4.3", "low", 2),
-            ("standard", "grok-4.3", "medium", 4),
-            ("deep", "grok-4.7", "high", 6),
+            ("quick", "grok-4.5", "low", 2, 3),
+            ("standard", "grok-4.5", "medium", 3, 5),
+            ("deep", "grok-4.5", "high", 5, 8),
         ],
     )
     def test_depth_presets(
-        self, depth: str, expected_model: str, expected_effort: str, expected_turns: int
+        self,
+        depth: str,
+        expected_model: str,
+        expected_effort: str,
+        expected_turns: int,
+        expected_sub_queries: int,
     ) -> None:
         preset = resolve_depth_preset(depth)
         resolved = resolve_model_config(preset=preset)
         assert resolved.model == expected_model
         assert resolved.reasoning_effort == expected_effort
         assert resolved.max_turns == expected_turns
+        assert resolved.max_sub_queries == expected_sub_queries
+
+    def test_max_turns_override_scales_sub_query_budget(self) -> None:
+        preset = resolve_depth_preset("standard")
+        assert resolve_model_config(preset=preset, max_turns=1).max_sub_queries == 2
+        assert resolve_model_config(preset=preset, max_turns=3).max_sub_queries == 5
+        assert resolve_model_config(preset=preset, max_turns=4).max_sub_queries == 8
+        assert resolve_model_config(preset=preset, max_turns=10).max_sub_queries == 12
 
     def test_all_supported_models_resolve(self) -> None:
         preset = resolve_depth_preset("standard")
         for model_id in SUPPORTED_MODELS:
             cfg = resolve_model_config(preset=preset, model=model_id)
             assert cfg.model == model_id
-            if model_id == "grok-4.20-0309-non-reasoning":
+            if model_id in ("grok-4.20-0309-non-reasoning", "grok-4.20-0309-reasoning"):
                 assert cfg.reasoning_effort is None
             else:
                 assert cfg.reasoning_effort == "medium"
@@ -230,12 +249,23 @@ class TestModelAndDepthResolution:
 
     @pytest.mark.parametrize(
         "model_id",
-        ["grok-4.6", "grok-4.7", "grok-4.20-0309-reasoning", "grok-4.20-multi-agent-0309"],
+        ["grok-4.6", "grok-4.7", "grok-4.20-multi-agent-0309"],
     )
     def test_models_supporting_xhigh_effort(self, model_id: str) -> None:
         preset = resolve_depth_preset("deep")
         cfg = resolve_model_config(preset=preset, model=model_id, reasoning_effort="xhigh")
         assert cfg.reasoning_effort == "xhigh"
+
+    def test_grok_4_20_reasoning_omits_effort_by_default_and_rejects_explicit(self) -> None:
+        preset = resolve_depth_preset("standard")
+        cfg = resolve_model_config(preset=preset, model="grok-4.20-0309-reasoning")
+        assert cfg.reasoning_effort is None
+        with pytest.raises(ValidationError, match=r"does not accept reasoning\.effort='high'"):
+            resolve_model_config(
+                preset=preset,
+                model="grok-4.20-0309-reasoning",
+                reasoning_effort="high",
+            )
 
     def test_non_reasoning_model_omits_effort_by_default_and_rejects_explicit(self) -> None:
         cfg = resolve_model_config(
@@ -270,3 +300,32 @@ class TestModelAndDepthResolution:
     def test_invalid_sort_modes_rejected(self, bad_sort: str) -> None:
         with pytest.raises(ValidationError, match="Invalid sort"):
             validate_sort_mode(bad_sort)
+
+
+class TestRuntimeEnvConfig:
+    def test_concurrency_cooldown_and_progress_env_validation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("X_SEARCH_MCP_MAX_CONCURRENT", raising=False)
+        monkeypatch.delenv("X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS", raising=False)
+        monkeypatch.delenv("X_SEARCH_MCP_PROGRESS_INTERVAL_SECS", raising=False)
+        assert get_max_concurrent_requests() == 2
+        assert get_rate_limit_cooldown_secs() == 15.0
+        assert get_progress_interval_secs() == 5.0
+
+        monkeypatch.setenv("X_SEARCH_MCP_MAX_CONCURRENT", "4")
+        monkeypatch.setenv("X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS", "0")
+        monkeypatch.setenv("X_SEARCH_MCP_PROGRESS_INTERVAL_SECS", "0")
+        assert get_max_concurrent_requests() == 4
+        assert get_rate_limit_cooldown_secs() == 0.0
+        assert get_progress_interval_secs() == 0.0
+
+        monkeypatch.setenv("X_SEARCH_MCP_MAX_CONCURRENT", "0")
+        with pytest.raises(ValueError, match="X_SEARCH_MCP_MAX_CONCURRENT"):
+            get_max_concurrent_requests()
+        monkeypatch.setenv("X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS", "-1")
+        with pytest.raises(ValueError, match="X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS"):
+            get_rate_limit_cooldown_secs()
+        monkeypatch.setenv("X_SEARCH_MCP_PROGRESS_INTERVAL_SECS", "abc")
+        with pytest.raises(ValueError, match="X_SEARCH_MCP_PROGRESS_INTERVAL_SECS"):
+            get_progress_interval_secs()

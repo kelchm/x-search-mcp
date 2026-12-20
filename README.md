@@ -6,7 +6,7 @@ Read-only MCP server and CLI for searching and reading public X posts via xAI's 
 
 - **Read-only MCP surface**: exposes only `x_search` and `x_read_thread`. No auth, `web_search`, or media-generation tools are registered on the MCP server.
 - **Cross-process safe OAuth2 lifecycle**: RFC 8628 device-code login, atomic `0600` token cache writes, `fcntl.flock` cross-process refresh deduplication, hot-reload on file change (no server restart after re-login), proactive refresh within 120s of JWT expiry, and optional `XAI_REFRESH_TOKEN_SEED` bootstrapping.
-- **Gateway & Kubernetes ready**: stateless Streamable HTTP (`stateless_http=True`), zero `3xx` redirects on `/mcp`, offline `initialize` / `tools/list`, `GET /healthz` returning `200` even before login, and upstream auth expiry surfaced as an MCP tool error (`AUTH_EXPIRED: ...`) over HTTP `200` rather than HTTP `401`.
+- **Gateway & Kubernetes ready**: stateless Streamable HTTP (`stateless_http=True`), zero `3xx` redirects on `/mcp`, offline `initialize` / `tools/list`, `GET /healthz` returning `200` even before login, periodic MCP `notifications/progress` SSE heartbeats, bounded upstream concurrency with adaptive rate-limit cooldown, and upstream auth expiry surfaced as an MCP tool error (`AUTH_EXPIRED: ...`) over HTTP `200` rather than HTTP `401`.
 
 ## Quick Start
 
@@ -123,8 +123,8 @@ Search public X posts via xAI's Responses API `x_search` tool.
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `query` | `string` | required | Non-empty search query or question. |
-| `depth` | `"quick" \| "standard" \| "deep"` | `"standard"` | `quick`: `grok-4.3` / `low` / 2 turns; `standard`: `grok-4.3` / `medium` / 4 turns; `deep`: `grok-4.7` / `high` / 6 turns. |
-| `sort` | `"mixed" \| "top" \| "latest"` | `"mixed"` | Steers `x_keyword_search` mode: `mixed` combines `Top` + `Latest` when `max_turns >= 2` (or prefers `Top` with 1 turn) to avoid recency-only bias; `top` favors high-engagement posts; `latest` favors chronological updates. |
+| `depth` | `"quick" \| "standard" \| "deep"` | `"standard"` | `quick`: `grok-4.5` / `low` / 2 turns (≤3 sub-queries); `standard`: `grok-4.5` / `medium` / 3 turns (≤5 sub-queries); `deep`: `grok-4.5` / `high` / 5 turns (≤8 sub-queries). |
+| `sort` | `"mixed" \| "top" \| "latest"` | `"mixed"` | Steers `x_keyword_search` mode: `mixed` combines `Top` keyword and semantic/`Latest` discovery when `max_turns >= 2` (or prefers `Top` with 1 turn) to avoid recency-only bias; `top` favors high-engagement posts; `latest` favors chronological updates. |
 | `allowed_x_handles` | `list[str] \| null` | `null` | Up to 20 handles (leading `@` stripped). Mutually exclusive with `excluded_x_handles`. |
 | `excluded_x_handles` | `list[str] \| null` | `null` | Up to 20 handles (leading `@` stripped). Mutually exclusive with `allowed_x_handles`. |
 | `from_date` | `string \| null` | `null` | Strict `YYYY-MM-DD` (inclusive UTC). |
@@ -170,6 +170,9 @@ x-search-mcp search "<query>" [--depth quick|standard|deep] [--sort mixed|top|la
 | `XAI_REFRESH_TOKEN_SEED` | unset | Optional declarative refresh token seed (tracked via `seed_sha256` in cache). |
 | `XAI_BACKEND` | `api` | Upstream backend: `api` (`https://api.x.ai/v1/responses`) or `proxy` (`https://cli-chat-proxy.grok.com/v1/responses`). |
 | `X_SEARCH_MCP_HTTP_TIMEOUT_SECS` | `120` | Read timeout in seconds for xAI Responses API requests. |
+| `X_SEARCH_MCP_MAX_CONCURRENT` | `2` | Maximum concurrent upstream xAI requests per server process (serializes bursts to avoid Cloudflare 1015 rate limits). |
+| `X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS` | `15` | Adaptive cooldown window in seconds after upstream HTTP 429 or total internal `x_search` 429/1015 failures (`0` disables cooldown). |
+| `X_SEARCH_MCP_PROGRESS_INTERVAL_SECS` | `5` | Interval in seconds between MCP `notifications/progress` SSE heartbeats while waiting on xAI (`0` disables heartbeats). |
 | `X_SEARCH_MCP_BEARER_TOKEN` | unset | Optional constant-time Bearer token protecting HTTP `/mcp` (disabled when unset). |
 
 ## Development

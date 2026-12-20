@@ -33,10 +33,17 @@ class EntitlementError(XSearchError):
 
 
 class RateLimitError(XSearchError):
-    """Upstream xAI returned HTTP 429 (rate limited)."""
+    """Upstream xAI returned HTTP 429 or internal x_search rate-limit failure."""
 
-    def __init__(self, message: str, *, retry_after: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: str | None = None,
+        internal: bool = False,
+    ) -> None:
         self.retry_after = retry_after
+        self.internal = internal
         super().__init__(message)
 
 

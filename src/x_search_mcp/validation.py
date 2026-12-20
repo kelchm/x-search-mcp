@@ -62,11 +62,12 @@ class ParsedPostRef:
 
 @dataclass(frozen=True)
 class ResolvedModelConfig:
-    """Validated model, reasoning effort, and turn budget."""
+    """Validated model, reasoning effort, turn budget, and sub-query budget."""
 
     model: str
     reasoning_effort: str | None
     max_turns: int
+    max_sub_queries: int
 
 
 def validate_query(query: str) -> str:
@@ -287,8 +288,14 @@ def resolve_model_config(
                 f"(got {max_turns})."
             )
         resolved_turns = max_turns
+        resolved_sub_queries = (
+            preset.max_sub_queries
+            if max_turns == preset.max_turns
+            else min(max(max_turns * 2, 2), 12)
+        )
     else:
         resolved_turns = preset.max_turns
+        resolved_sub_queries = preset.max_sub_queries
 
     spec = MODEL_SPECS[resolved_model]
     if reasoning_effort is not None:
@@ -300,13 +307,17 @@ def resolve_model_config(
                 f"Model {resolved_model!r} is non-reasoning and does not accept "
                 f"reasoning.effort={effort!r}."
             )
+        if not spec.allowed_efforts:
+            raise ValidationError(
+                f"Model {resolved_model!r} does not accept reasoning.effort={effort!r}."
+            )
         if effort not in spec.allowed_efforts:
             raise ValidationError(
                 f"Model {resolved_model!r} rejects reasoning.effort={effort!r}. "
                 f"Allowed values: {', '.join(spec.allowed_efforts)}."
             )
         resolved_effort: str | None = effort
-    elif not spec.supports_reasoning:
+    elif not spec.supports_reasoning or not spec.allowed_efforts:
         resolved_effort = None
     else:
         if preset.reasoning_effort not in spec.allowed_efforts:
@@ -320,4 +331,5 @@ def resolve_model_config(
         model=resolved_model,
         reasoning_effort=resolved_effort,
         max_turns=resolved_turns,
+        max_sub_queries=resolved_sub_queries,
     )

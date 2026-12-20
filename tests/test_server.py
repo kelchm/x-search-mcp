@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -99,6 +100,8 @@ class TestFastMCPHttpGatewayCompatibility:
                     assert names == ["x_read_thread", "x_search"]
                     for tool in tools:
                         assert tool["annotations"]["readOnlyHint"] is True
+                        # FastMCP Context injection must never leak into tool inputSchema.
+                        assert "ctx" not in tool["inputSchema"].get("properties", {})
                     search_tool = next(t for t in tools if t["name"] == "x_search")
                     sort_prop = search_tool["inputSchema"]["properties"]["sort"]
                     assert sort_prop["default"] == "mixed"
@@ -327,6 +330,174 @@ class TestFastMCPHttpGatewayCompatibility:
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
             )
         assert r_ok.status_code == 200
+
+    async def test_stateless_http_streams_progress_heartbeats_when_token_provided(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        now = int(time.time())
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": now + 3600}),
+                refresh_token="rt_ok",
+                expires_at=now + 3600,
+            ),
+        )
+
+        async def slow_upstream(_request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.18)
+            return httpx.Response(200, json=sample_responses_payload())
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(slow_upstream)
+        ) as upstream_http:
+            tm = TokenManager(
+                cache_path=cache, refresh_token_seed=None, http_client=upstream_http
+            )
+            xai_client = XAIResponsesClient(token_manager=tm, http_client=upstream_http)
+            mcp = create_mcp_server(client=xai_client, progress_interval_secs=0.05)
+            app = create_http_app(mcp=mcp, bearer_token=None)
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    follow_redirects=False,
+                ) as api,
+            ):
+                # With progressToken -> emits notifications/progress SSE frames before result
+                resp = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search",
+                            "arguments": {"query": "slow search", "depth": "quick"},
+                            "_meta": {"progressToken": "prog-10"},
+                        },
+                    },
+                )
+                assert resp.status_code == 200
+                events = [
+                    json.loads(line[len("data: ") :])
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                progress_events = [
+                    e for e in events if e.get("method") == "notifications/progress"
+                ]
+                result_events = [e for e in events if e.get("id") == 10]
+                assert len(progress_events) >= 2
+                assert progress_events[0]["params"]["progressToken"] == "prog-10"
+                assert "x_search (quick)" in progress_events[0]["params"]["message"]
+                assert len(result_events) == 1
+                assert result_events[0]["result"]["isError"] is False
+
+                # Without progressToken -> no progress frames, still succeeds cleanly
+                resp_no_tok = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search",
+                            "arguments": {"query": "no progress token", "depth": "quick"},
+                        },
+                    },
+                )
+                assert resp_no_tok.status_code == 200
+                events_no_tok = [
+                    json.loads(line[len("data: ") :])
+                    for line in resp_no_tok.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert not [
+                    e for e in events_no_tok if e.get("method") == "notifications/progress"
+                ]
+                assert len([e for e in events_no_tok if e.get("id") == 11]) == 1
+
+    async def test_internal_429_surfaces_as_mcp_tool_error_over_http_200(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        now = int(time.time())
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": now + 3600}),
+                refresh_token="rt_ok",
+                expires_at=now + 3600,
+            ),
+        )
+
+        def rate_limited_upstream(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "grok-4.5",
+                    "output": [
+                        {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                        {
+                            "type": "message",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "All X searches failed: status 429 error code: 1015.",
+                                }
+                            ],
+                        },
+                    ],
+                    "citations": [],
+                    "usage": {},
+                },
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(rate_limited_upstream)
+        ) as upstream_http:
+            tm = TokenManager(
+                cache_path=cache, refresh_token_seed=None, http_client=upstream_http
+            )
+            xai_client = XAIResponsesClient(
+                token_manager=tm,
+                http_client=upstream_http,
+                internal_retry_delay_secs=0.0,
+            )
+            app = create_http_app(client=xai_client, bearer_token=None)
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    follow_redirects=False,
+                ) as api,
+            ):
+                resp = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search",
+                            "arguments": {"query": "test 1015"},
+                        },
+                    },
+                )
+
+        assert resp.status_code == 200
+        body = _parse_mcp_http_body(resp)
+        assert body["result"]["isError"] is True
+        assert "429 / error 1015" in body["result"]["content"][0]["text"]
 
 
 class TestStdioSmoke:

@@ -49,6 +49,7 @@ class ModelSpec:
     model_id: str
     supports_reasoning: bool
     allowed_efforts: tuple[str, ...]
+    is_multi_agent: bool = False
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
@@ -75,7 +76,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "grok-4.20-0309-reasoning": ModelSpec(
         model_id="grok-4.20-0309-reasoning",
         supports_reasoning=True,
-        allowed_efforts=("low", "medium", "high", "xhigh"),
+        # xAI rejects reasoning.effort on grok-4.20-0309-reasoning with HTTP 400.
+        allowed_efforts=(),
     ),
     "grok-4.20-0309-non-reasoning": ModelSpec(
         model_id="grok-4.20-0309-non-reasoning",
@@ -86,6 +88,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         model_id="grok-4.20-multi-agent-0309",
         supports_reasoning=True,
         allowed_efforts=("low", "medium", "high", "xhigh"),
+        is_multi_agent=True,
     ),
 }
 
@@ -97,15 +100,24 @@ class DepthPreset:
     model: str
     reasoning_effort: str
     max_turns: int
+    max_sub_queries: int
 
 
 DEPTH_PRESETS: dict[str, DepthPreset] = {
-    "quick": DepthPreset(model="grok-4.3", reasoning_effort="low", max_turns=2),
-    "standard": DepthPreset(model="grok-4.3", reasoning_effort="medium", max_turns=4),
-    "deep": DepthPreset(model="grok-4.7", reasoning_effort="high", max_turns=6),
+    "quick": DepthPreset(model="grok-4.5", reasoning_effort="low", max_turns=2, max_sub_queries=3),
+    "standard": DepthPreset(
+        model="grok-4.5", reasoning_effort="medium", max_turns=3, max_sub_queries=5
+    ),
+    "deep": DepthPreset(model="grok-4.5", reasoning_effort="high", max_turns=5, max_sub_queries=8),
 }
 
-READ_THREAD_PRESET = DepthPreset(model="grok-4.3", reasoning_effort="low", max_turns=2)
+READ_THREAD_PRESET = DepthPreset(
+    model="grok-4.3", reasoning_effort="low", max_turns=2, max_sub_queries=2
+)
+
+DEFAULT_MAX_CONCURRENT = 2
+DEFAULT_RATE_LIMIT_COOLDOWN_SECS = 15.0
+DEFAULT_PROGRESS_INTERVAL_SECS = 5.0
 
 
 def grok_shell_headers(*, model_override: str | None = None) -> dict[str, str]:
@@ -164,6 +176,60 @@ def get_http_timeout_secs() -> float:
     if value <= 0:
         raise ValueError(
             f"Invalid X_SEARCH_MCP_HTTP_TIMEOUT_SECS={raw!r}: must be greater than zero."
+        )
+    return value
+
+
+def get_max_concurrent_requests() -> int:
+    """Return max concurrent upstream xAI requests (default 2)."""
+    raw = os.getenv("X_SEARCH_MCP_MAX_CONCURRENT", str(DEFAULT_MAX_CONCURRENT)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_MAX_CONCURRENT={raw!r}: must be a positive integer."
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_MAX_CONCURRENT={raw!r}: must be at least 1."
+        )
+    return value
+
+
+def get_rate_limit_cooldown_secs() -> float:
+    """Return adaptive cooldown window in seconds after 429/1015 (default 15; 0 disables)."""
+    raw = os.getenv(
+        "X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS",
+        str(DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
+    ).strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS={raw!r}: must be a non-negative number."
+        ) from exc
+    if value < 0:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS={raw!r}: must be zero or greater."
+        )
+    return value
+
+
+def get_progress_interval_secs() -> float:
+    """Return MCP progress notification heartbeat interval in seconds (default 5; 0 disables)."""
+    raw = os.getenv(
+        "X_SEARCH_MCP_PROGRESS_INTERVAL_SECS",
+        str(DEFAULT_PROGRESS_INTERVAL_SECS),
+    ).strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_PROGRESS_INTERVAL_SECS={raw!r}: must be a non-negative number."
+        ) from exc
+    if value < 0:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_PROGRESS_INTERVAL_SECS={raw!r}: must be zero or greater."
         )
     return value
 
