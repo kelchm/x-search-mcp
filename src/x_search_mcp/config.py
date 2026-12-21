@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,6 +119,9 @@ READ_THREAD_PRESET = DepthPreset(
 DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_RATE_LIMIT_COOLDOWN_SECS = 15.0
 DEFAULT_PROGRESS_INTERVAL_SECS = 5.0
+DEFAULT_SYNC_WAIT_SECS = 45.0
+DEFAULT_JOB_TTL_SECS = 900.0
+DEFAULT_MAX_JOBS = 128
 
 
 def grok_shell_headers(*, model_override: str | None = None) -> dict[str, str]:
@@ -173,9 +177,9 @@ def get_http_timeout_secs() -> float:
         raise ValueError(
             f"Invalid X_SEARCH_MCP_HTTP_TIMEOUT_SECS={raw!r}: must be a positive number."
         ) from exc
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         raise ValueError(
-            f"Invalid X_SEARCH_MCP_HTTP_TIMEOUT_SECS={raw!r}: must be greater than zero."
+            f"Invalid X_SEARCH_MCP_HTTP_TIMEOUT_SECS={raw!r}: must be a finite number > 0."
         )
     return value
 
@@ -208,9 +212,10 @@ def get_rate_limit_cooldown_secs() -> float:
         raise ValueError(
             f"Invalid X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS={raw!r}: must be a non-negative number."
         ) from exc
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         raise ValueError(
-            f"Invalid X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS={raw!r}: must be zero or greater."
+            f"Invalid X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS={raw!r}: "
+            "must be a finite number >= 0."
         )
     return value
 
@@ -227,9 +232,47 @@ def get_progress_interval_secs() -> float:
         raise ValueError(
             f"Invalid X_SEARCH_MCP_PROGRESS_INTERVAL_SECS={raw!r}: must be a non-negative number."
         ) from exc
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         raise ValueError(
-            f"Invalid X_SEARCH_MCP_PROGRESS_INTERVAL_SECS={raw!r}: must be zero or greater."
+            f"Invalid X_SEARCH_MCP_PROGRESS_INTERVAL_SECS={raw!r}: must be a finite number >= 0."
+        )
+    return value
+
+
+def get_sync_wait_secs() -> float:
+    """Return sync-wait deadline before async job handoff in seconds (default 45; 0 disables)."""
+    raw = os.getenv(
+        "X_SEARCH_MCP_SYNC_WAIT_SECS",
+        str(DEFAULT_SYNC_WAIT_SECS),
+    ).strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_SYNC_WAIT_SECS={raw!r}: must be a non-negative number."
+        ) from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_SYNC_WAIT_SECS={raw!r}: must be a finite number >= 0."
+        )
+    return value
+
+
+def get_job_ttl_secs() -> float:
+    """Return retention TTL in seconds for completed/failed async jobs (default 900)."""
+    raw = os.getenv(
+        "X_SEARCH_MCP_JOB_TTL_SECS",
+        str(DEFAULT_JOB_TTL_SECS),
+    ).strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_JOB_TTL_SECS={raw!r}: must be a positive number."
+        ) from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"Invalid X_SEARCH_MCP_JOB_TTL_SECS={raw!r}: must be a finite number > 0."
         )
     return value
 

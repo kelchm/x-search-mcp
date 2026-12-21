@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import math
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -25,18 +26,22 @@ from x_search_mcp import __version__
 from x_search_mcp.auth import TokenManager
 from x_search_mcp.client import XAIResponsesClient
 from x_search_mcp.config import (
+    DEFAULT_SYNC_WAIT_SECS,
     get_backend,
     get_bearer_token,
     get_http_host,
     get_http_port,
     get_http_timeout_secs,
+    get_job_ttl_secs,
     get_max_concurrent_requests,
     get_progress_interval_secs,
     get_rate_limit_cooldown_secs,
+    get_sync_wait_secs,
     get_transport,
     is_loopback_host,
 )
-from x_search_mcp.errors import AuthExpiredError, XSearchError
+from x_search_mcp.errors import AuthExpiredError, ValidationError, XSearchError
+from x_search_mcp.jobs import ProgressCallback, ProgressUpdate, SearchJobStore
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +49,9 @@ _UNSET = object()
 
 SERVER_INSTRUCTIONS = (
     "Read-only MCP server for searching and reading public X (Twitter) posts via xAI's "
-    "Responses API x_search tool. Exposes x_search and x_read_thread only."
+    "Responses API x_search tool. Exposes x_search, x_read_thread, and x_search_result only. "
+    "If x_search or x_read_thread returns status='running' with a job_id, call "
+    "x_search_result(job_id=...) to wait for and retrieve the final result."
 )
 
 _READ_ONLY_ANNOTATIONS = {
@@ -110,6 +117,7 @@ async def _progress_heartbeat(
     *,
     interval_secs: float,
     label: str,
+    message_fn: Callable[[], str | None] | None = None,
 ) -> AsyncIterator[None]:
     """Emit periodic MCP ``notifications/progress`` ticks while waiting on xAI.
 
@@ -130,11 +138,17 @@ async def _progress_heartbeat(
             await asyncio.sleep(interval_secs)
             step += 1
             elapsed = int(time.monotonic() - started)
+            live = message_fn() if message_fn is not None else None
+            msg = (
+                f"{label}: {live} ({elapsed}s)"
+                if live
+                else f"{label} in progress ({elapsed}s)..."
+            )
             with suppress(Exception):
                 await ctx.report_progress(
                     progress=float(step),
                     total=None,
-                    message=f"{label} in progress ({elapsed}s)...",
+                    message=msg,
                 )
 
     task = asyncio.create_task(_ticker())
@@ -149,26 +163,39 @@ async def _progress_heartbeat(
 def create_mcp_server(
     *,
     client: XAIResponsesClient | None = None,
+    job_store: SearchJobStore | None = None,
     progress_interval_secs: float | None = None,
+    sync_wait_secs: float | None = None,
 ) -> FastMCP:
-    """Construct a FastMCP server exposing exactly two read-only X tools.
+    """Construct a FastMCP server exposing read-only X tools.
 
-    Never touches ``auth.x.ai`` or ``api.x.ai`` at creation, ``initialize``, or
-    ``tools/list`` time — credentials are loaded lazily on tool invocation.
+    Exposes ``x_search``, ``x_read_thread``, and ``x_search_result``. Never touches
+    ``auth.x.ai`` or ``api.x.ai`` at creation, ``initialize``, or ``tools/list`` time —
+    credentials are loaded lazily on tool invocation.
     """
     xai_client = client or XAIResponsesClient()
+    store = job_store or SearchJobStore(ttl_secs=get_job_ttl_secs())
+
     if progress_interval_secs is not None:
-        if progress_interval_secs < 0:
-            raise ValueError("progress_interval_secs must be zero or greater.")
-        resolved_progress_interval = progress_interval_secs
+        if not math.isfinite(progress_interval_secs) or progress_interval_secs < 0:
+            raise ValueError("progress_interval_secs must be a finite number >= 0.")
+        resolved_progress_interval = float(progress_interval_secs)
     else:
         resolved_progress_interval = get_progress_interval_secs()
+
+    if sync_wait_secs is not None:
+        if not math.isfinite(sync_wait_secs) or sync_wait_secs < 0:
+            raise ValueError("sync_wait_secs must be a finite number >= 0.")
+        resolved_sync_wait = float(sync_wait_secs)
+    else:
+        resolved_sync_wait = get_sync_wait_secs()
 
     @asynccontextmanager
     async def _lifespan(_server: FastMCP) -> AsyncIterator[None]:
         try:
             yield
         finally:
+            await store.aclose()
             await xai_client.token_manager.aclose()
 
     mcp = FastMCP(
@@ -203,6 +230,11 @@ def create_mcp_server(
         unrelated topics into one prompt—focused queries yield higher recall and avoid
         triggering upstream X search rate limits.
 
+        Waits synchronously up to the server's sync-wait deadline (default 45s) and returns
+        the complete result directly when finished. If xAI is still running at the deadline,
+        returns ``{"status": "running", "job_id": "..."}`` so you can call
+        ``x_search_result(job_id=...)`` without hitting 60s MCP gateway/client timeouts.
+
         Args:
             query: Search query or research question about public X posts.
             depth: Search depth preset: ``quick`` (grok-4.5, low, 2 turns),
@@ -222,25 +254,42 @@ def create_mcp_server(
             model: Optional xAI model override (e.g., ``grok-4.5``, ``grok-4.3``, ``grok-4.7``).
             max_turns: Optional server-side search turn budget (1..12).
         """
+        latest_progress: list[str] = []
+
+        def _track_progress(update: ProgressUpdate) -> None:
+            latest_progress[:] = [update.message]
+
+        def _run(on_progress: ProgressCallback) -> Any:
+            return xai_client.x_search(
+                query=query,
+                depth=depth,
+                sort=sort,
+                allowed_x_handles=allowed_x_handles,
+                excluded_x_handles=excluded_x_handles,
+                from_date=from_date,
+                to_date=to_date,
+                enable_image_understanding=enable_image_understanding,
+                enable_video_understanding=enable_video_understanding,
+                model=model,
+                max_turns=max_turns,
+                on_progress=on_progress,
+            )
+
         try:
             async with _progress_heartbeat(
                 ctx,
                 interval_secs=resolved_progress_interval,
                 label=f"x_search ({depth})",
+                message_fn=lambda: latest_progress[0] if latest_progress else None,
             ):
-                return await xai_client.x_search(
-                    query=query,
-                    depth=depth,
-                    sort=sort,
-                    allowed_x_handles=allowed_x_handles,
-                    excluded_x_handles=excluded_x_handles,
-                    from_date=from_date,
-                    to_date=to_date,
-                    enable_image_understanding=enable_image_understanding,
-                    enable_video_understanding=enable_video_understanding,
-                    model=model,
-                    max_turns=max_turns,
-                )
+                if resolved_sync_wait > 0:
+                    return await store.start_and_wait(
+                        _run,
+                        operation="x_search",
+                        wait_secs=resolved_sync_wait,
+                        on_progress=_track_progress,
+                    )
+                return await _run(_track_progress)
         except AuthExpiredError as exc:
             # Surface upstream auth expiry as an MCP tool error over HTTP 200 (never HTTP 401).
             raise ToolError(str(exc)) from None
@@ -263,6 +312,10 @@ def create_mcp_server(
         xAI's upstream ``x_thread_fetch`` may return raw ``https://t.co/...`` shortlinks when
         expanded URL metadata is unavailable; those are preserved verbatim.
 
+        If the fetch does not finish within the server's sync-wait deadline (default 45s),
+        returns ``{"status": "running", "job_id": "..."}`` for retrieval via
+        ``x_search_result(job_id=...)``.
+
         Args:
             post_url_or_id: Full ``x.com`` / ``twitter.com`` status URL or numeric status ID.
             question: Optional focus question to extract answers for from the fetched thread text.
@@ -270,22 +323,94 @@ def create_mcp_server(
             enable_video_understanding: Enable video analysis for media attached to the thread.
             model: Optional xAI model override (default ``grok-4.3``).
         """
+        latest_progress: list[str] = []
+
+        def _track_progress(update: ProgressUpdate) -> None:
+            latest_progress[:] = [update.message]
+
+        def _run(on_progress: ProgressCallback) -> Any:
+            return xai_client.x_read_thread(
+                post_url_or_id=post_url_or_id,
+                question=question,
+                enable_image_understanding=enable_image_understanding,
+                enable_video_understanding=enable_video_understanding,
+                model=model,
+                on_progress=on_progress,
+            )
+
         try:
             async with _progress_heartbeat(
                 ctx,
                 interval_secs=resolved_progress_interval,
                 label="x_read_thread",
+                message_fn=lambda: latest_progress[0] if latest_progress else None,
             ):
-                return await xai_client.x_read_thread(
-                    post_url_or_id=post_url_or_id,
-                    question=question,
-                    enable_image_understanding=enable_image_understanding,
-                    enable_video_understanding=enable_video_understanding,
-                    model=model,
-                )
+                if resolved_sync_wait > 0:
+                    return await store.start_and_wait(
+                        _run,
+                        operation="x_read_thread",
+                        wait_secs=resolved_sync_wait,
+                        on_progress=_track_progress,
+                    )
+                return await _run(_track_progress)
         except AuthExpiredError as exc:
             raise ToolError(str(exc)) from None
         except XSearchError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(name="x_search_result", annotations=_READ_ONLY_ANNOTATIONS)
+    async def x_search_result(
+        job_id: str,
+        wait_secs: float | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Wait for and retrieve the result of a long-running ``x_search`` or ``x_read_thread``.
+
+        Call this tool when ``x_search`` or ``x_read_thread`` returned
+        ``{"status": "running", "job_id": "..."}``. Returns the completed result payload as
+        soon as it finishes, or another ``status: "running"`` snapshot if it is still running
+        after ``wait_secs``. Safe to call more than once for a completed job until it expires.
+
+        Args:
+            job_id: The ``job_id`` returned by an earlier ``x_search`` or ``x_read_thread`` call.
+            wait_secs: Optional seconds to wait before returning (default: server sync-wait
+                deadline, typically 45s; ``0`` performs a non-blocking status check).
+        """
+        max_wait = max(resolved_sync_wait, 120.0)
+        if wait_secs is None:
+            effective_wait = (
+                resolved_sync_wait if resolved_sync_wait > 0 else DEFAULT_SYNC_WAIT_SECS
+            )
+        else:
+            if (
+                isinstance(wait_secs, bool)
+                or not isinstance(wait_secs, (int, float))
+                or not math.isfinite(wait_secs)
+                or wait_secs < 0
+                or wait_secs > max_wait
+            ):
+                raise ToolError(
+                    f"wait_secs must be a finite number between 0 and {int(max_wait)}."
+                )
+            effective_wait = float(wait_secs)
+
+        cleaned_job_id = job_id.strip() if isinstance(job_id, str) else ""
+
+        def _current_job_progress() -> str | None:
+            job = store.get(cleaned_job_id) if cleaned_job_id else None
+            return job.progress if job is not None else None
+
+        try:
+            async with _progress_heartbeat(
+                ctx,
+                interval_secs=resolved_progress_interval,
+                label="x_search_result",
+                message_fn=_current_job_progress,
+            ):
+                return await store.wait_for_result(job_id, wait_secs=effective_wait)
+        except AuthExpiredError as exc:
+            raise ToolError(str(exc)) from None
+        except (ValidationError, XSearchError) as exc:
             raise ToolError(str(exc)) from None
 
     return mcp
@@ -356,6 +481,8 @@ def run_server(
     max_concurrent = get_max_concurrent_requests()
     cooldown_secs = get_rate_limit_cooldown_secs()
     progress_interval = get_progress_interval_secs()
+    sync_wait = get_sync_wait_secs()
+    job_ttl = get_job_ttl_secs()
 
     token_manager = TokenManager(cache_path=token_cache)
     xai_client = XAIResponsesClient(
@@ -365,7 +492,13 @@ def run_server(
         max_concurrent=max_concurrent,
         rate_limit_cooldown_secs=cooldown_secs,
     )
-    mcp = create_mcp_server(client=xai_client, progress_interval_secs=progress_interval)
+    job_store = SearchJobStore(ttl_secs=job_ttl)
+    mcp = create_mcp_server(
+        client=xai_client,
+        job_store=job_store,
+        progress_interval_secs=progress_interval,
+        sync_wait_secs=sync_wait,
+    )
 
     if raw_transport == "stdio":
         mcp.run(transport="stdio", show_banner=False)
