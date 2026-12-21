@@ -277,6 +277,18 @@ def get_job_ttl_secs() -> float:
     return value
 
 
+def get_stream_enabled() -> bool:
+    """Return whether upstream xAI Responses calls use SSE streaming (default True)."""
+    raw = os.getenv("X_SEARCH_MCP_STREAM", "true").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid X_SEARCH_MCP_STREAM={raw!r}: expected a boolean (true/false, 1/0)."
+    )
+
+
 def get_transport() -> Transport:
     """Return configured MCP transport ('stdio' or 'http')."""
     raw = os.getenv("X_SEARCH_MCP_TRANSPORT", "stdio").strip().lower()

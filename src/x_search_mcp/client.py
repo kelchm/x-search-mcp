@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import math
@@ -27,6 +28,7 @@ from x_search_mcp.config import (
     get_http_timeout_secs,
     get_max_concurrent_requests,
     get_rate_limit_cooldown_secs,
+    get_stream_enabled,
     grok_shell_headers,
 )
 from x_search_mcp.errors import (
@@ -108,12 +110,11 @@ _SEARCH_TOOL_NAMES = frozenset(
 _TOOL_RATE_LIMIT_RE = re.compile(
     r"(?:"
     r"error\s*code\s*:?\s*1015\b"
-    r"|(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\b(?:http|status)\s*429(?:\s+too\s+many\s+requests)?\b"
-    r"|(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\b429\s+too\s+many\s+requests\b"
-    r"|(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\brate[\s-]?limit(?:ing)?\s+errors?\b"
+    r"|\b(?:http|status)\s*429(?:\s+too\s+many\s+requests)?\b"
+    r"|\b429\s+too\s+many\s+requests\b"
+    r"|\brate[\s-]?limit(?:ing)?\s+errors?\b"
     r"|\bdue\s+to\s+(?:an?\s+)?(?:api\s+)?rate[\s-]?limit(?:ing|ed|s)?\b"
     r"|\b(?:returned|hit|encountered|failed)\b[^.\n]{0,40}"
-    r"(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)"
     r"\b(?:rate[\s-]?limit(?:ed|ing)?|429|too\s+many\s+requests|1015)\b"
     r"|\b(?:all\s+(?:attempted\s+)?(?:x\s+)?searches|"
     r"(?:high-engagement\s+)?keyword\s+search(?:es)?|"
@@ -124,8 +125,55 @@ _TOOL_RATE_LIMIT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_NEGATED_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:no|not|never|without|zero)\b(?:\s+(?:a|an|any|single|other|further)){0,2}"
+    r"\s+(?:(?:http|status)\s+)?$"
+    r"|\b(?:did\s+not|didn't|never)\s+$"
+    r"|\bno\s+(?:x\s+)?(?:search(?:es)?|queries|calls|requests)\s+$"
+    r")",
+    re.IGNORECASE,
+)
 
 _MAX_TOOL_ERROR_OUTPUT_LEN = 500
+
+
+def _has_rate_limit_signal(text: str) -> bool:
+    """Return True if ``text`` reports a non-negated tool rate-limit/429/1015 error."""
+    for match in _TOOL_RATE_LIMIT_RE.finditer(text):
+        # Inspect the immediate prefix in the same sentence/line for negation.
+        start = max(0, match.start() - 40)
+        prefix = text[start : match.start()]
+        for sep in ("\n", ".", ";"):
+            idx = prefix.rfind(sep)
+            if idx != -1:
+                prefix = prefix[idx + 1 :]
+        if _NEGATED_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _is_tool_error_output(item: dict[str, Any], raw_out: str) -> bool:
+    """Return True when a ``custom_tool_call_output`` looks like a tool error, not tweet data."""
+    if item.get("is_error") is True or item.get("status") == "failed":
+        return True
+    stripped = raw_out.strip()
+    if not stripped or len(stripped) > _MAX_TOOL_ERROR_OUTPUT_LEN:
+        return False
+    # A JSON array (e.g. list of tweets) is fetched post data, not a tool error string.
+    if stripped.startswith("["):
+        return False
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return True
+        if isinstance(parsed, dict) and not any(
+            k in parsed for k in ("error", "error_code", "status_code", "code")
+        ):
+            return False
+    return True
 
 _MAX_COOLDOWN_WAIT_SECS = 10.0
 _MAX_COOLDOWN_CAP_SECS = 60.0
@@ -443,16 +491,15 @@ def parse_responses_payload(
                 entry["arguments"] = raw_args
             tool_calls.append(entry)
             item_err = item.get("error")
-            if isinstance(item_err, str) and _TOOL_RATE_LIMIT_RE.search(item_err):
+            if isinstance(item_err, str) and _has_rate_limit_signal(item_err):
                 tool_output_rate_limited = True
         elif item_type == "custom_tool_call_output":
             raw_out = item.get("output")
-            is_error_item = (
-                item.get("is_error") is True
-                or item.get("status") == "failed"
-                or (isinstance(raw_out, str) and len(raw_out) <= _MAX_TOOL_ERROR_OUTPUT_LEN)
-            )
-            if is_error_item and isinstance(raw_out, str) and _TOOL_RATE_LIMIT_RE.search(raw_out):
+            if (
+                isinstance(raw_out, str)
+                and _is_tool_error_output(item, raw_out)
+                and _has_rate_limit_signal(raw_out)
+            ):
                 tool_output_rate_limited = True
 
     # Top-level citations (strings or dicts with "url")
@@ -484,7 +531,7 @@ def parse_responses_payload(
         model_value = resolved_model
 
     # Detect internal xAI x_search/x_thread_fetch 429 (e.g. Cloudflare 1015) masked by HTTP 200.
-    has_rate_limit_signal = tool_output_rate_limited or bool(_TOOL_RATE_LIMIT_RE.search(answer))
+    has_rate_limit_signal = tool_output_rate_limited or _has_rate_limit_signal(answer)
     no_successful_fetches = (
         server_reported_calls in (None, 0)
         and usage_out["x_posts_fetched"] in (None, 0)
@@ -697,9 +744,10 @@ def _extract_sse_error(payload: dict[str, Any]) -> str:
 def _raise_sse_error(payload: dict[str, Any], *, prefix: str) -> None:
     detail = _extract_sse_error(payload)
     err_obj = payload.get("error")
-    err_code = err_obj.get("code") if isinstance(err_obj, dict) else payload.get("code")
-    combined = f"{err_code} {detail}" if err_code else detail
-    if _TOOL_RATE_LIMIT_RE.search(combined) or str(err_code).lower() in (
+    nested_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+    err_code = nested_code if nested_code is not None else payload.get("code")
+    combined = f"{err_code} {detail}" if err_code is not None else detail
+    if _has_rate_limit_signal(combined) or str(err_code).lower() in (
         "429",
         "rate_limit_exceeded",
         "too_many_requests",
@@ -707,6 +755,79 @@ def _raise_sse_error(payload: dict[str, Any], *, prefix: str) -> None:
     ):
         raise RateLimitError(f"{prefix}: {detail}")
     raise UpstreamAPIError(f"{prefix}: {detail}")
+
+
+async def _iter_sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
+    """Yield SSE lines split strictly on CR, LF, or CRLF (preserving U+2028/U+2029 in JSON)."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    pending_cr = False
+
+    async for chunk in resp.aiter_bytes():
+        text = decoder.decode(chunk, final=False)
+        if not text:
+            continue
+        if pending_cr:
+            if text.startswith("\n"):
+                text = text[1:]
+            pending_cr = False
+        buf += text
+        start = 0
+        length = len(buf)
+        i = 0
+        while i < length:
+            ch = buf[i]
+            if ch == "\n":
+                yield buf[start:i]
+                i += 1
+                start = i
+            elif ch == "\r":
+                yield buf[start:i]
+                if i + 1 < length:
+                    if buf[i + 1] == "\n":
+                        i += 2
+                    else:
+                        i += 1
+                    start = i
+                else:
+                    pending_cr = True
+                    i += 1
+                    start = i
+            else:
+                i += 1
+        buf = buf[start:]
+
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        if pending_cr and tail.startswith("\n"):
+            tail = tail[1:]
+        buf += tail
+    if buf:
+        yield buf
+
+
+def _response_has_message_text(resp_obj: dict[str, Any]) -> bool:
+    output_text = resp_obj.get("output_text")
+    if isinstance(output_text, str) and output_text:
+        return True
+    output = resp_obj.get("output")
+    if not isinstance(output, list):
+        return False
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        content = item.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") in ("output_text", "text")
+                and isinstance(block.get("text"), str)
+                and block["text"]
+            ):
+                return True
+    return False
 
 
 async def _consume_responses_sse(
@@ -718,6 +839,7 @@ async def _consume_responses_sse(
     event_name = ""
     data_lines: list[str] = []
     final_response: dict[str, Any] | None = None
+    stream_done = False
     streamed_items: list[dict[str, Any]] = []
     streamed_text_deltas: list[str] = []
     seen_tool_ids: set[str] = set()
@@ -730,9 +852,12 @@ async def _consume_responses_sse(
             on_progress(ProgressUpdate(message=message, searches_started=searches_started))
 
     def _dispatch(ev_name: str, raw_data: str) -> None:
-        nonlocal final_response, searches_started, output_chars, last_reported_chars
+        nonlocal final_response, stream_done, searches_started, output_chars, last_reported_chars
         cleaned = raw_data.strip()
-        if not cleaned or cleaned == "[DONE]":
+        if not cleaned:
+            return
+        if cleaned == "[DONE]":
+            stream_done = True
             return
         if not cleaned.startswith("{"):
             logger.debug("Skipping non-JSON SSE data frame: %r", cleaned[:80])
@@ -749,15 +874,16 @@ async def _consume_responses_sse(
         if ev_type == "error":
             _raise_sse_error(parsed, prefix="xAI Responses API stream error")
 
-        if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+        if ev_type == "response.failed":
+            resp_obj = parsed.get("response")
+            target = resp_obj if isinstance(resp_obj, dict) and resp_obj.get("error") else parsed
+            _raise_sse_error(target, prefix="xAI Responses API stream failed")
+
+        if ev_type in ("response.completed", "response.incomplete"):
             resp_obj = parsed.get("response")
             if isinstance(resp_obj, dict):
-                if ev_type == "response.failed" and resp_obj.get("error"):
-                    _raise_sse_error(resp_obj, prefix="xAI Responses API stream failed")
                 final_response = resp_obj
-                return
-            if ev_type == "response.failed":
-                _raise_sse_error(parsed, prefix="xAI Responses API stream failed")
+                stream_done = True
             return
 
         if ev_type in ("response.output_item.added", "response.output_item.done"):
@@ -798,12 +924,14 @@ async def _consume_responses_sse(
                         f"{output_chars} chars)..."
                     )
 
-    async for line in resp.aiter_lines():
+    async for line in _iter_sse_lines(resp):
         if line == "":
             if data_lines:
                 _dispatch(event_name, "\n".join(data_lines))
                 event_name = ""
                 data_lines = []
+                if stream_done:
+                    break
             continue
         if line.startswith(":"):
             continue
@@ -812,7 +940,7 @@ async def _consume_responses_sse(
         elif line.startswith("data:"):
             data_lines.append(line[len("data:") :].lstrip())
 
-    if data_lines:
+    if data_lines and not stream_done:
         _dispatch(event_name, "\n".join(data_lines))
 
     if final_response is None:
@@ -820,13 +948,16 @@ async def _consume_responses_sse(
             "xAI Responses API SSE stream ended before a terminal response event."
         )
 
-    # Defensive merge: if a backend's terminal response event omitted output items/text
-    # while earlier SSE events streamed them, reconstruct output so answers aren't lost.
-    if not final_response.get("output") and (streamed_items or streamed_text_deltas):
+    # Defensive merge: if a terminal response omitted output items or omitted message text
+    # while earlier SSE events streamed them, reconstruct so answers aren't lost.
+    raw_output = final_response.get("output")
+    existing_output = list(raw_output) if isinstance(raw_output, list) else []
+    needs_items = not existing_output and bool(streamed_items)
+    needs_text = not _response_has_message_text(final_response) and bool(streamed_text_deltas)
+    if needs_items or needs_text:
         merged = dict(final_response)
-        reconstructed = list(streamed_items)
-        has_message = any(item.get("type") == "message" for item in reconstructed)
-        if not has_message and streamed_text_deltas:
+        reconstructed = list(streamed_items) if needs_items else existing_output
+        if needs_text and not _response_has_message_text({"output": reconstructed}):
             reconstructed.append(
                 {
                     "type": "message",
@@ -851,6 +982,7 @@ class XAIResponsesClient:
         http_client: httpx.AsyncClient | None = None,
         max_concurrent: int | None = None,
         rate_limit_cooldown_secs: float | None = None,
+        stream: bool | None = None,
         internal_retry_delay_secs: float = _DEFAULT_INTERNAL_RETRY_DELAY_SECS,
         monotonic_clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -869,6 +1001,7 @@ class XAIResponsesClient:
         self._external_http_client = http_client
         self._explicit_max_concurrent = max_concurrent
         self._explicit_cooldown_secs = rate_limit_cooldown_secs
+        self._explicit_stream = stream
         self._internal_retry_delay_secs = float(internal_retry_delay_secs)
         self._monotonic_clock = monotonic_clock
         self._sleep_fn = sleep_fn
@@ -899,6 +1032,11 @@ class XAIResponsesClient:
                 raise ValueError("rate_limit_cooldown_secs must be zero or greater.")
             return self._explicit_cooldown_secs
         return get_rate_limit_cooldown_secs()
+
+    def _resolve_stream(self) -> bool:
+        if self._explicit_stream is not None:
+            return self._explicit_stream
+        return get_stream_enabled()
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         if self._semaphore is None:
@@ -1253,8 +1391,9 @@ class XAIResponsesClient:
             "tools": [tool_def],
             "max_turns": resolved.max_turns,
             "store": False,
-            "stream": True,
         }
+        if self._resolve_stream():
+            payload["stream"] = True
         if resolved.reasoning_effort is not None:
             payload["reasoning"] = {"effort": resolved.reasoning_effort}
 
@@ -1320,8 +1459,9 @@ class XAIResponsesClient:
             "tools": [tool_def],
             "max_turns": resolved.max_turns,
             "store": False,
-            "stream": True,
         }
+        if self._resolve_stream():
+            payload["stream"] = True
         if resolved.reasoning_effort is not None:
             payload["reasoning"] = {"effort": resolved.reasoning_effort}
 

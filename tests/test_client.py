@@ -1513,3 +1513,266 @@ class TestUpstreamSSEStreaming:
             )
             with pytest.raises(UpstreamAPIError, match="overall timeout"):
                 await client.x_search(query="never ending stream")
+
+    async def test_sse_response_failed_without_error_object_always_raises(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        sse = (
+            "event: response.output_text.delta\n"
+            'data: {"type":"response.output_text.delta","delta":"Partial answer..."}\n\n'
+            "event: response.failed\n"
+            'data: {"type":"response.failed","response":{"status":"failed","error":null}}\n\n'
+        )
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse.encode("utf-8"),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            with pytest.raises(UpstreamAPIError, match="stream failed"):
+                await client.x_search(query="failed without nested error")
+
+    async def test_sse_completed_stream_that_stays_open_returns_immediately(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        completed_payload = sample_responses_payload()
+        never = asyncio.Event()
+
+        class _OpenAfterCompletedSSE(httpx.AsyncByteStream):
+            async def __aiter__(self):  # type: ignore[no-untyped-def]
+                done = {"type": "response.completed", "response": completed_payload}
+                yield f"event: response.completed\ndata: {json.dumps(done)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+                await never.wait()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_OpenAfterCompletedSSE(),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                timeout_secs=0.25,
+                http_client=http_client,
+            )
+            res = await client.x_search(query="stays open after completed")
+        assert res["model"] == "grok-4.3"
+        assert len(res["citations"]) == 4
+
+    async def test_sse_reconstructs_text_when_terminal_output_has_only_tool_calls(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        sse = (
+            "event: response.output_text.delta\n"
+            'data: {"type":"response.output_text.delta","delta":"Reconstructed answer."}\n\n'
+            "event: response.completed\n"
+            'data: {"type":"response.completed","response":{"model":"grok-4.5",'
+            '"output":[{"type":"custom_tool_call","name":"x_keyword_search"}],'
+            '"usage":{"server_side_tool_usage_details":{"x_search_calls":1}}}}\n\n'
+        )
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse.encode("utf-8"),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            res = await client.x_search(query="tool-only terminal output")
+        assert res["answer"] == "Reconstructed answer."
+        assert res["tool_calls"] == [{"name": "x_keyword_search"}]
+
+    async def test_sse_top_level_code_429_sets_cooldown(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        sse = (
+            "event: error\n"
+            'data: {"type":"error","code":429,"error":{"message":"quota exceeded"}}\n\n'
+        )
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse.encode("utf-8"),
+            )
+
+        now = 200.0
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                rate_limit_cooldown_secs=15.0,
+                monotonic_clock=lambda: now,
+            )
+            with pytest.raises(RateLimitError, match="quota exceeded"):
+                await client.x_search(query="top-level 429")
+            with pytest.raises(RateLimitError, match="cooldown"):
+                await client.x_search(query="blocked by cooldown")
+        assert calls == 1
+
+    async def test_sse_preserves_unicode_line_separators_in_json(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        text_with_ls = "Line one\u2028Line two\u2029Paragraph"
+        completed = {
+            "type": "response.completed",
+            "response": {
+                "model": "grok-4.5",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": text_with_ls}],
+                    }
+                ],
+                "citations": [],
+                "usage": {},
+            },
+        }
+        # ensure_ascii=False emits literal UTF-8 U+2028 / U+2029 bytes inside the SSE data line
+        raw_sse = (
+            "event: response.completed\n"
+            f"data: {json.dumps(completed, ensure_ascii=False)}\n\n"
+        ).encode()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+                content=raw_sse,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            res = await client.x_search(query="unicode line separator")
+        assert res["answer"] == text_with_ls
+
+    @pytest.mark.parametrize(
+        "answer_text",
+        [
+            "No HTTP 429 Too Many Requests occurred during the rollout.",
+            "The API did not hit any rate limit today.",
+            "Users never encountered a rate limit on the new endpoint.",
+            "No searches failed due to rate limiting.",
+            "There was not a single HTTP 429 in the logs.",
+            "Confirmed no  rate limit errors reported.",
+        ],
+    )
+    async def test_negated_rate_limit_phrases_do_not_false_positive(
+        self, tmp_path: Path, answer_text: str
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "grok-4.5",
+                    "output": [
+                        {"type": "custom_tool_call", "name": "x_keyword_search"},
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": answer_text}],
+                        },
+                    ],
+                    "citations": [],
+                    "usage": {},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            res = await client.x_search(query="rate limit status")
+        assert res["answer"] == answer_text
+        assert "degraded" not in res
+        assert "warnings" not in res
+
+    async def test_multi_agent_quoted_tweet_mentioning_1015_is_not_degraded(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        quoted_tweets = json.dumps(
+            [{"id": "123", "text": "Getting Cloudflare error code 1015 on login today"}]
+        )
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "grok-4.20-multi-agent-0309",
+                    "output": [
+                        {"type": "custom_tool_call", "name": "x_keyword_search"},
+                        {"type": "custom_tool_call_output", "output": quoted_tweets},
+                        {
+                            "type": "message",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "One user reported Cloudflare error code 1015.",
+                                }
+                            ],
+                        },
+                    ],
+                    "citations": ["https://x.com/alice/status/123"],
+                    "usage": {"server_side_tool_usage_details": {"x_search_calls": 1}},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            res = await client.x_search(
+                query="cloudflare 1015 reports",
+                model="grok-4.20-multi-agent-0309",
+            )
+        assert "degraded" not in res
+        assert "warnings" not in res
+
+    async def test_stream_disabled_omits_stream_flag_and_accepts_json(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        monkeypatch.setenv("X_SEARCH_MCP_STREAM", "false")
+        captured: dict[str, Any] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured["accept"] = request.headers.get("accept")
+            captured["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json=sample_responses_payload())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            res = await client.x_search(query="non streaming mode")
+        assert "stream" not in captured["body"]
+        assert captured["accept"] == "application/json"
+        assert res["model"] == "grok-4.3"

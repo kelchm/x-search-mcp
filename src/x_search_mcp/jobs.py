@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import secrets
 import time
@@ -13,6 +14,8 @@ from typing import Any, Literal
 
 from x_search_mcp.config import DEFAULT_JOB_TTL_SECS, DEFAULT_MAX_JOBS
 from x_search_mcp.errors import UpstreamAPIError, ValidationError
+
+logger = logging.getLogger(__name__)
 
 JobOperation = Literal["x_search", "x_read_thread"]
 JobStatus = Literal["running", "completed", "failed"]
@@ -42,6 +45,7 @@ class SearchJob:
     searches_started: int = 0
     result: dict[str, Any] | None = None
     error: Exception | None = None
+    handed_off: bool = False
     task: asyncio.Task[None] | None = None
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -80,16 +84,25 @@ class SearchJobStore:
         *,
         ttl_secs: float = DEFAULT_JOB_TTL_SECS,
         max_jobs: int = DEFAULT_MAX_JOBS,
+        max_running_jobs: int | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not math.isfinite(ttl_secs) or ttl_secs <= 0:
             raise ValueError("ttl_secs must be a finite number greater than zero.")
         if max_jobs < 1:
             raise ValueError("max_jobs must be at least 1.")
+        if max_running_jobs is not None and max_running_jobs < 1:
+            raise ValueError("max_running_jobs must be at least 1.")
         self._ttl_secs = float(ttl_secs)
         self._max_jobs = int(max_jobs)
+        self._max_running_jobs = (
+            min(int(max_running_jobs), self._max_jobs)
+            if max_running_jobs is not None
+            else self._max_jobs
+        )
         self._clock = monotonic_clock
         self._jobs: dict[str, SearchJob] = {}
+        self._closing = False
 
     @property
     def active_count(self) -> int:
@@ -134,9 +147,11 @@ class SearchJobStore:
         """Start an upstream request, waiting up to ``wait_secs`` before handing off."""
         if not math.isfinite(wait_secs) or wait_secs < 0:
             raise ValueError("wait_secs must be a finite number >= 0.")
+        if self._closing:
+            raise UpstreamAPIError("Server is shutting down; cannot start a new search job.")
 
         self.prune()
-        if self.active_count >= self._max_jobs:
+        if self.active_count >= self._max_running_jobs:
             raise UpstreamAPIError(
                 f"Too many concurrent background search jobs ({self.active_count}); "
                 "wait for existing jobs to complete before starting another."
@@ -163,27 +178,57 @@ class SearchJobStore:
                 job.status = "failed"
                 job.finished_at = self._clock()
                 job.done_event.set()
+                if job.handed_off:
+                    elapsed = max(0.0, job.finished_at - job.created_at)
+                    logger.warning(
+                        "Handed-off job %s (%s) cancelled after %.1fs.",
+                        job.job_id,
+                        job.operation,
+                        elapsed,
+                    )
                 raise
             except Exception as exc:
                 job.error = exc
                 job.status = "failed"
                 job.finished_at = self._clock()
                 job.done_event.set()
+                if job.handed_off:
+                    elapsed = max(0.0, job.finished_at - job.created_at)
+                    logger.warning(
+                        "Handed-off job %s (%s) failed after %.1fs (%s: %s).",
+                        job.job_id,
+                        job.operation,
+                        elapsed,
+                        type(exc).__name__,
+                        exc,
+                    )
             else:
                 job.result = res
                 job.status = "completed"
                 job.finished_at = self._clock()
                 job.done_event.set()
+                if job.handed_off:
+                    elapsed = max(0.0, job.finished_at - job.created_at)
+                    logger.info(
+                        "Handed-off job %s (%s) completed after %.1fs.",
+                        job.job_id,
+                        job.operation,
+                        elapsed,
+                    )
 
         job.task = asyncio.create_task(_runner())
         self._jobs[job_id] = job
 
         if wait_secs == 0:
+            job.handed_off = True
             return job.running_payload(self._clock())
 
         try:
             await asyncio.wait_for(job.done_event.wait(), timeout=wait_secs)
         except TimeoutError:
+            if self._closing or job_id not in self._jobs:
+                raise UpstreamAPIError("Search job was cancelled during server shutdown.") from None
+            job.handed_off = True
             return job.running_payload(self._clock())
         except asyncio.CancelledError:
             # Caller disconnected before receiving job_id; cancel to avoid orphaned work.
@@ -235,13 +280,19 @@ class SearchJobStore:
 
     async def aclose(self) -> None:
         """Cancel and drain any running background tasks during server shutdown."""
-        tasks = [
-            job.task
-            for job in self._jobs.values()
-            if job.task is not None and not job.task.done()
-        ]
+        self._closing = True
+        jobs = list(self._jobs.values())
+        tasks = [job.task for job in jobs if job.task is not None and not job.task.done()]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # Finalize any job cancelled before _runner even started so waiters unblock cleanly.
+        now = self._clock()
+        for job in jobs:
+            if not job.done_event.is_set():
+                job.error = UpstreamAPIError("Search job was cancelled before completion.")
+                job.status = "failed"
+                job.finished_at = now
+                job.done_event.set()
         self._jobs.clear()

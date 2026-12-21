@@ -12,6 +12,7 @@ from x_search_mcp.config import (
     get_max_concurrent_requests,
     get_progress_interval_secs,
     get_rate_limit_cooldown_secs,
+    get_stream_enabled,
     get_sync_wait_secs,
 )
 from x_search_mcp.errors import ValidationError
@@ -358,3 +359,19 @@ class TestRuntimeEnvConfig:
             monkeypatch.setenv("X_SEARCH_MCP_JOB_TTL_SECS", bad)
             with pytest.raises(ValueError, match="X_SEARCH_MCP_JOB_TTL_SECS"):
                 get_job_ttl_secs()
+
+    def test_stream_enabled_env_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("X_SEARCH_MCP_STREAM", raising=False)
+        assert get_stream_enabled() is True
+
+        for truthy in ("true", "TRUE", "1", "yes", "on"):
+            monkeypatch.setenv("X_SEARCH_MCP_STREAM", truthy)
+            assert get_stream_enabled() is True
+
+        for falsy in ("false", "FALSE", "0", "no", "off"):
+            monkeypatch.setenv("X_SEARCH_MCP_STREAM", falsy)
+            assert get_stream_enabled() is False
+
+        monkeypatch.setenv("X_SEARCH_MCP_STREAM", "maybe")
+        with pytest.raises(ValueError, match="X_SEARCH_MCP_STREAM"):
+            get_stream_enabled()

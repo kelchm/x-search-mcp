@@ -220,3 +220,57 @@ class TestSearchJobStore:
         await store.aclose()
         with pytest.raises(UpstreamAPIError, match="cancelled"):
             await poller
+
+    async def test_aclose_before_runner_starts_unblocks_waiter_and_rejects_admissions(
+        self,
+    ) -> None:
+        store = SearchJobStore()
+        never = asyncio.Event()
+
+        async def slow(_cb: ProgressCallback) -> dict[str, Any]:
+            await never.wait()
+            return {"ok": True}
+
+        # Schedule start_and_wait, then immediately close before _runner even gets a turn
+        waiter = asyncio.create_task(
+            store.start_and_wait(slow, operation="x_search", wait_secs=0.05)
+        )
+        # Let start_and_wait create the job & enter wait_for, then close immediately
+        await asyncio.sleep(0)
+        await store.aclose()
+        with pytest.raises(UpstreamAPIError, match="cancelled"):
+            await waiter
+
+        # New admissions after aclose() are rejected immediately
+        with pytest.raises(UpstreamAPIError, match="shutting down"):
+            await store.start_and_wait(slow, operation="x_search", wait_secs=0.05)
+
+    async def test_max_running_jobs_enforced_independently_of_max_jobs(self) -> None:
+        store = SearchJobStore(max_jobs=10, max_running_jobs=2)
+        rel1 = asyncio.Event()
+        rel2 = asyncio.Event()
+
+        async def op1(_cb: ProgressCallback) -> dict[str, Any]:
+            await rel1.wait()
+            return {"n": 1}
+
+        async def op2(_cb: ProgressCallback) -> dict[str, Any]:
+            await rel2.wait()
+            return {"n": 2}
+
+        h1 = await store.start_and_wait(op1, operation="x_search", wait_secs=0.02)
+        h2 = await store.start_and_wait(op2, operation="x_search", wait_secs=0.02)
+        assert store.active_count == 2
+
+        with pytest.raises(UpstreamAPIError, match="Too many concurrent background search jobs"):
+            await store.start_and_wait(op1, operation="x_search", wait_secs=0.02)
+
+        rel1.set()
+        assert await store.wait_for_result(h1["job_id"], wait_secs=1.0) == {"n": 1}
+        assert store.active_count == 1
+        # Both completed h1 and running h2 remain stored under max_jobs=10
+        assert store.get(h1["job_id"]) is not None
+        assert store.get(h2["job_id"]) is not None
+
+        rel2.set()
+        assert await store.wait_for_result(h2["job_id"], wait_secs=1.0) == {"n": 2}

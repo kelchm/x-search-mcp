@@ -16,6 +16,7 @@ from typing import Any, Literal
 import uvicorn
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import StrictFloat, StrictInt
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -36,6 +37,7 @@ from x_search_mcp.config import (
     get_max_concurrent_requests,
     get_progress_interval_secs,
     get_rate_limit_cooldown_secs,
+    get_stream_enabled,
     get_sync_wait_secs,
     get_transport,
     is_loopback_host,
@@ -174,7 +176,11 @@ def create_mcp_server(
     credentials are loaded lazily on tool invocation.
     """
     xai_client = client or XAIResponsesClient()
-    store = job_store or SearchJobStore(ttl_secs=get_job_ttl_secs())
+    default_max_running = max(xai_client._resolve_max_concurrent() * 4, 8)
+    store = job_store or SearchJobStore(
+        ttl_secs=get_job_ttl_secs(),
+        max_running_jobs=default_max_running,
+    )
 
     if progress_interval_secs is not None:
         if not math.isfinite(progress_interval_secs) or progress_interval_secs < 0:
@@ -361,38 +367,35 @@ def create_mcp_server(
     @mcp.tool(name="x_search_result", annotations=_READ_ONLY_ANNOTATIONS)
     async def x_search_result(
         job_id: str,
-        wait_secs: float | None = None,
+        wait_secs: StrictFloat | StrictInt | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Wait for and retrieve the result of a long-running ``x_search`` or ``x_read_thread``.
 
         Call this tool when ``x_search`` or ``x_read_thread`` returned
         ``{"status": "running", "job_id": "..."}``. Returns the completed result payload as
-        soon as it finishes, or another ``status: "running"`` snapshot if it is still running
-        after ``wait_secs``. Safe to call more than once for a completed job until it expires.
+        soon as it finishes (note: a completed response may carry ``status: "incomplete"`` if
+        xAI hit a token limit), or another ``status: "running"`` snapshot if still running.
+        Safe to call more than once for a completed job until TTL or capacity eviction.
 
         Args:
             job_id: The ``job_id`` returned by an earlier ``x_search`` or ``x_read_thread`` call.
-            wait_secs: Optional seconds to wait before returning (default: server sync-wait
-                deadline, typically 45s; ``0`` performs a non-blocking status check).
+            wait_secs: Optional seconds to wait before returning (default and max: server
+                sync-wait deadline, typically 45s; larger values are silently clamped so
+                polls stay under 60s gateway timeouts; ``0`` performs a non-blocking check).
         """
-        max_wait = max(resolved_sync_wait, 120.0)
+        max_wait = resolved_sync_wait if resolved_sync_wait > 0 else DEFAULT_SYNC_WAIT_SECS
         if wait_secs is None:
-            effective_wait = (
-                resolved_sync_wait if resolved_sync_wait > 0 else DEFAULT_SYNC_WAIT_SECS
-            )
+            effective_wait = max_wait
         else:
             if (
                 isinstance(wait_secs, bool)
                 or not isinstance(wait_secs, (int, float))
                 or not math.isfinite(wait_secs)
                 or wait_secs < 0
-                or wait_secs > max_wait
             ):
-                raise ToolError(
-                    f"wait_secs must be a finite number between 0 and {int(max_wait)}."
-                )
-            effective_wait = float(wait_secs)
+                raise ToolError("wait_secs must be a finite non-negative number.")
+            effective_wait = min(float(wait_secs), max_wait)
 
         cleaned_job_id = job_id.strip() if isinstance(job_id, str) else ""
 
@@ -483,6 +486,7 @@ def run_server(
     progress_interval = get_progress_interval_secs()
     sync_wait = get_sync_wait_secs()
     job_ttl = get_job_ttl_secs()
+    stream_enabled = get_stream_enabled()
 
     token_manager = TokenManager(cache_path=token_cache)
     xai_client = XAIResponsesClient(
@@ -491,8 +495,12 @@ def run_server(
         timeout_secs=timeout_secs,
         max_concurrent=max_concurrent,
         rate_limit_cooldown_secs=cooldown_secs,
+        stream=stream_enabled,
     )
-    job_store = SearchJobStore(ttl_secs=job_ttl)
+    job_store = SearchJobStore(
+        ttl_secs=job_ttl,
+        max_running_jobs=max(max_concurrent * 4, 8),
+    )
     mcp = create_mcp_server(
         client=xai_client,
         job_store=job_store,
