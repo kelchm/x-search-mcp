@@ -148,12 +148,12 @@ Fetch and extract a specific X post along with parent posts, quoted posts, and k
 
 ### `x_search_result`
 
-Wait for and retrieve the final result of a long-running `x_search` or `x_read_thread` call that exceeded `X_SEARCH_MCP_SYNC_WAIT_SECS` (default `45s`) and returned `{"status": "running", "job_id": "..."}`. Returns the completed result payload immediately upon completion (or another `running` snapshot with live streamed progress if still running). Safe to poll repeatedly until `X_SEARCH_MCP_JOB_TTL_SECS` expires. Jobs are stored in process memory, so HTTP deployments using async handoff should run a single replica (or use session affinity); set `X_SEARCH_MCP_SYNC_WAIT_SECS=0` for pure multi-replica stateless mode.
+Wait for and retrieve the final result of a long-running `x_search` or `x_read_thread` call that exceeded `X_SEARCH_MCP_SYNC_WAIT_SECS` (default `45s`) and returned `{"status": "running", "job_id": "..."}`. Returns the completed result payload immediately upon completion (or another `running` snapshot with live streamed progress if still running). Safe to poll repeatedly until `X_SEARCH_MCP_JOB_TTL_SECS` expires or capacity eviction (oldest finished jobs are evicted past 128 stored entries). Jobs are stored in process memory, so HTTP deployments using async handoff should run a single replica with `strategy: Recreate` (or sticky routing); set `X_SEARCH_MCP_SYNC_WAIT_SECS=0` for pure multi-replica stateless mode.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `job_id` | `string` | required | Job ID returned by an earlier `x_search` or `x_read_thread` handoff. |
-| `wait_secs` | `float \| null` | server default (`45`) | Seconds to wait before returning (`0` performs a non-blocking status check). |
+| `wait_secs` | `float \| null` | server default (`45`) | Seconds to wait before returning (silently clamped to `X_SEARCH_MCP_SYNC_WAIT_SECS`, typically `45s`; `0` performs a non-blocking check). |
 
 ## CLI Reference
 
@@ -178,7 +178,8 @@ x-search-mcp search "<query>" [--depth quick|standard|deep] [--sort mixed|top|la
 | `X_SEARCH_MCP_TOKEN_CACHE` | `$XDG_CONFIG_HOME/x-search-mcp/tokens.json` (or `~/.config/x-search-mcp/tokens.json`) | Path to token cache JSON (`0600`). Container default: `/data/tokens.json`. |
 | `XAI_REFRESH_TOKEN_SEED` | unset | Optional declarative refresh token seed (tracked via `seed_sha256` in cache). |
 | `XAI_BACKEND` | `api` | Upstream backend: `api` (`https://api.x.ai/v1/responses`) or `proxy` (`https://cli-chat-proxy.grok.com/v1/responses`). |
-| `X_SEARCH_MCP_HTTP_TIMEOUT_SECS` | `120` | Read timeout in seconds for xAI Responses API requests. |
+| `X_SEARCH_MCP_HTTP_TIMEOUT_SECS` | `120` | Read and overall per-attempt deadline in seconds for upstream xAI Responses API requests. |
+| `X_SEARCH_MCP_STREAM` | `true` | Enable upstream xAI SSE streaming (`stream: true`); set to `false` to fall back to non-streaming JSON responses. |
 | `X_SEARCH_MCP_MAX_CONCURRENT` | `2` | Maximum concurrent upstream xAI requests per server process (serializes bursts to avoid Cloudflare 1015 rate limits). |
 | `X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS` | `15` | Adaptive cooldown window in seconds after upstream HTTP 429 or total internal `x_search` 429/1015 failures (`0` disables cooldown). |
 | `X_SEARCH_MCP_PROGRESS_INTERVAL_SECS` | `5` | Interval in seconds between MCP `notifications/progress` SSE heartbeats while waiting on xAI (`0` disables heartbeats). |

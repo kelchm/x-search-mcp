@@ -630,6 +630,116 @@ class TestFastMCPHttpGatewayCompatibility:
                 assert b3["result"]["isError"] is True
                 assert "Unknown or expired" in b3["result"]["content"][0]["text"]
 
+    async def test_x_search_result_rejects_booleans_and_clamps_wait_secs(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        now = int(time.time())
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": now + 3600}),
+                refresh_token="rt_ok",
+                expires_at=now + 3600,
+            ),
+        )
+        release_stream = asyncio.Event()
+        completed_payload = sample_responses_payload()
+
+        class _HeldSSEStream(httpx.AsyncByteStream):
+            async def __aiter__(self):  # type: ignore[no-untyped-def]
+                await release_stream.wait()
+                done = {"type": "response.completed", "response": completed_payload}
+                yield f"event: response.completed\ndata: {json.dumps(done)}\n\n".encode()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_HeldSSEStream(),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as upstream_http:
+            tm = TokenManager(
+                cache_path=cache, refresh_token_seed=None, http_client=upstream_http
+            )
+            xai_client = XAIResponsesClient(token_manager=tm, http_client=upstream_http)
+            mcp = create_mcp_server(
+                client=xai_client,
+                progress_interval_secs=0.0,
+                sync_wait_secs=0.06,
+            )
+            app = create_http_app(mcp=mcp, bearer_token=None)
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    follow_redirects=False,
+                ) as api,
+            ):
+                r_start = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 30,
+                        "method": "tools/call",
+                        "params": {"name": "x_search", "arguments": {"query": "clamp test"}},
+                    },
+                )
+                b_start = _parse_mcp_http_body(r_start)
+                handoff = b_start["result"].get("structuredContent") or json.loads(
+                    b_start["result"]["content"][0]["text"]
+                )
+                job_id = handoff["job_id"]
+
+                # Boolean wait_secs is rejected strictly (not coerced to 1.0/0.0)
+                for bool_val in (True, False):
+                    r_bool = await api.post(
+                        "/mcp",
+                        headers={"Accept": MCP_ACCEPT},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 31,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "x_search_result",
+                                "arguments": {"job_id": job_id, "wait_secs": bool_val},
+                            },
+                        },
+                    )
+                    b_bool = _parse_mcp_http_body(r_bool)
+                    assert b_bool["result"]["isError"] is True
+
+                # Oversized wait_secs=90 silently clamps to sync_wait_secs=0.06 and returns running
+                t0 = time.monotonic()
+                r_clamp = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 32,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search_result",
+                            "arguments": {"job_id": job_id, "wait_secs": 90},
+                        },
+                    },
+                )
+                elapsed = time.monotonic() - t0
+                assert elapsed < 1.0
+                b_clamp = _parse_mcp_http_body(r_clamp)
+                assert b_clamp["result"]["isError"] is False
+                still = b_clamp["result"].get("structuredContent") or json.loads(
+                    b_clamp["result"]["content"][0]["text"]
+                )
+                assert still["status"] == "running"
+                assert still["job_id"] == job_id
+
+                release_stream.set()
+
     def test_create_mcp_server_rejects_non_finite_intervals(self) -> None:
         with pytest.raises(ValueError, match="progress_interval_secs"):
             create_mcp_server(progress_interval_secs=float("nan"))
