@@ -4,9 +4,9 @@ Read-only MCP server and CLI for searching and reading public X posts via xAI's 
 
 ## Features
 
-- **Read-only MCP surface**: exposes only `x_search` and `x_read_thread`. No auth, `web_search`, or media-generation tools are registered on the MCP server.
+- **Read-only MCP surface**: exposes only `x_search`, `x_read_thread`, and `x_search_result`. No auth, `web_search`, or media-generation tools are registered on the MCP server.
 - **Cross-process safe OAuth2 lifecycle**: RFC 8628 device-code login, atomic `0600` token cache writes, `fcntl.flock` cross-process refresh deduplication, hot-reload on file change (no server restart after re-login), proactive refresh within 120s of JWT expiry, and optional `XAI_REFRESH_TOKEN_SEED` bootstrapping.
-- **Gateway & Kubernetes ready**: stateless Streamable HTTP (`stateless_http=True`), zero `3xx` redirects on `/mcp`, offline `initialize` / `tools/list`, `GET /healthz` returning `200` even before login, periodic MCP `notifications/progress` SSE heartbeats, bounded upstream concurrency with adaptive rate-limit cooldown, and upstream auth expiry surfaced as an MCP tool error (`AUTH_EXPIRED: ...`) over HTTP `200` rather than HTTP `401`.
+- **Gateway & Kubernetes ready**: stateless Streamable HTTP (`stateless_http=True`), zero `3xx` redirects on `/mcp`, offline `initialize` / `tools/list`, `GET /healthz` returning `200` even before login, upstream xAI SSE streaming (`stream: true`) with hybrid sync-wait + `x_search_result` async handoff (defeats 60s MCPHub/harness timeouts without extra round trips on fast calls), periodic MCP `notifications/progress` SSE heartbeats, bounded upstream concurrency with adaptive rate-limit cooldown, and upstream auth expiry surfaced as an MCP tool error (`AUTH_EXPIRED: ...`) over HTTP `200` rather than HTTP `401`.
 
 ## Quick Start
 
@@ -146,6 +146,15 @@ Fetch and extract a specific X post along with parent posts, quoted posts, and k
 | `enable_video_understanding` | `bool` | `false` | Analyze videos in the thread. |
 | `model` | `string \| null` | `null` | Override model (defaults to `grok-4.3`, effort `low`, 2 turns). |
 
+### `x_search_result`
+
+Wait for and retrieve the final result of a long-running `x_search` or `x_read_thread` call that exceeded `X_SEARCH_MCP_SYNC_WAIT_SECS` (default `45s`) and returned `{"status": "running", "job_id": "..."}`. Returns the completed result payload immediately upon completion (or another `running` snapshot with live streamed progress if still running). Safe to poll repeatedly until `X_SEARCH_MCP_JOB_TTL_SECS` expires. Jobs are stored in process memory, so HTTP deployments using async handoff should run a single replica (or use session affinity); set `X_SEARCH_MCP_SYNC_WAIT_SECS=0` for pure multi-replica stateless mode.
+
+| Parameter | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `job_id` | `string` | required | Job ID returned by an earlier `x_search` or `x_read_thread` handoff. |
+| `wait_secs` | `float \| null` | server default (`45`) | Seconds to wait before returning (`0` performs a non-blocking status check). |
+
 ## CLI Reference
 
 ```bash
@@ -173,6 +182,8 @@ x-search-mcp search "<query>" [--depth quick|standard|deep] [--sort mixed|top|la
 | `X_SEARCH_MCP_MAX_CONCURRENT` | `2` | Maximum concurrent upstream xAI requests per server process (serializes bursts to avoid Cloudflare 1015 rate limits). |
 | `X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS` | `15` | Adaptive cooldown window in seconds after upstream HTTP 429 or total internal `x_search` 429/1015 failures (`0` disables cooldown). |
 | `X_SEARCH_MCP_PROGRESS_INTERVAL_SECS` | `5` | Interval in seconds between MCP `notifications/progress` SSE heartbeats while waiting on xAI (`0` disables heartbeats). |
+| `X_SEARCH_MCP_SYNC_WAIT_SECS` | `45` | Synchronous wait deadline in seconds for MCP `x_search` / `x_read_thread` before handing off a `job_id` for `x_search_result` (`0` disables async handoff). |
+| `X_SEARCH_MCP_JOB_TTL_SECS` | `900` | Retention TTL in seconds for completed/failed async jobs in memory. |
 | `X_SEARCH_MCP_BEARER_TOKEN` | unset | Optional constant-time Bearer token protecting HTTP `/mcp` (disabled when unset). |
 
 ## Development

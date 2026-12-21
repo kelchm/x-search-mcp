@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -34,6 +35,7 @@ from x_search_mcp.errors import (
     RateLimitError,
     UpstreamAPIError,
 )
+from x_search_mcp.jobs import ProgressCallback, ProgressUpdate
 from x_search_mcp.validation import (
     HANDLE_RE,
     STATUS_HOSTS,
@@ -65,8 +67,11 @@ views) when present in tool output; never estimate or fabricate missing metrics.
 5. Never fabricate posts, handles, quotes, timestamps, or URLs. If no relevant posts \
 are found, state that explicitly. If X search tools fail or are rate-limited (e.g., HTTP 429 \
 or error code 1015) and zero posts are retrieved, report only the tool error and do not \
-speculate about general themes from outside knowledge. If only some sub-queries are \
-rate-limited while others succeed, note that briefly in one sentence.
+speculate about general themes from outside knowledge. If x_keyword_search returns a \
+rate-limit / HTTP 429 / error code 1015 error, do NOT retry x_keyword_search again in the \
+same request—switch immediately to x_semantic_search for any remaining queries and synthesize \
+concisely. If only some sub-queries are rate-limited while others succeed, note that briefly \
+in one sentence.
 6. Return a complete, accurate, well-structured answer grounded directly in the retrieved posts.\
 """
 
@@ -103,11 +108,12 @@ _SEARCH_TOOL_NAMES = frozenset(
 _TOOL_RATE_LIMIT_RE = re.compile(
     r"(?:"
     r"error\s*code\s*:?\s*1015\b"
-    r"|\b(?:http|status)\s*429(?:\s+too\s+many\s+requests)?\b"
-    r"|\b429\s+too\s+many\s+requests\b"
-    r"|\brate[\s-]?limit(?:ing)?\s+errors?\b"
+    r"|(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\b(?:http|status)\s*429(?:\s+too\s+many\s+requests)?\b"
+    r"|(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\b429\s+too\s+many\s+requests\b"
+    r"|(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\brate[\s-]?limit(?:ing)?\s+errors?\b"
     r"|\bdue\s+to\s+(?:an?\s+)?(?:api\s+)?rate[\s-]?limit(?:ing|ed|s)?\b"
     r"|\b(?:returned|hit|encountered|failed)\b[^.\n]{0,40}"
+    r"(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)"
     r"\b(?:rate[\s-]?limit(?:ed|ing)?|429|too\s+many\s+requests|1015)\b"
     r"|\b(?:all\s+(?:attempted\s+)?(?:x\s+)?searches|"
     r"(?:high-engagement\s+)?keyword\s+search(?:es)?|"
@@ -118,6 +124,8 @@ _TOOL_RATE_LIMIT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+_MAX_TOOL_ERROR_OUTPUT_LEN = 500
 
 _MAX_COOLDOWN_WAIT_SECS = 10.0
 _MAX_COOLDOWN_CAP_SECS = 60.0
@@ -439,7 +447,12 @@ def parse_responses_payload(
                 tool_output_rate_limited = True
         elif item_type == "custom_tool_call_output":
             raw_out = item.get("output")
-            if isinstance(raw_out, str) and _TOOL_RATE_LIMIT_RE.search(raw_out):
+            is_error_item = (
+                item.get("is_error") is True
+                or item.get("status") == "failed"
+                or (isinstance(raw_out, str) and len(raw_out) <= _MAX_TOOL_ERROR_OUTPUT_LEN)
+            )
+            if is_error_item and isinstance(raw_out, str) and _TOOL_RATE_LIMIT_RE.search(raw_out):
                 tool_output_rate_limited = True
 
     # Top-level citations (strings or dicts with "url")
@@ -492,8 +505,14 @@ def parse_responses_payload(
         and not is_multi_agent
         and (server_reported_calls is None or server_reported_calls < inferred_search_calls)
     )
-    if has_unbilled_calls and has_rate_limit_signal:
-        if server_reported_calls is not None:
+    if (has_unbilled_calls and has_rate_limit_signal) or (
+        is_multi_agent and tool_output_rate_limited
+    ):
+        if (
+            not is_multi_agent
+            and server_reported_calls is not None
+            and 0 < server_reported_calls < inferred_search_calls
+        ):
             failed_count = inferred_search_calls - server_reported_calls
             warnings.append(
                 f"partial_rate_limit: {failed_count} of {inferred_search_calls} internal X "
@@ -661,6 +680,165 @@ def _parse_retry_after_secs(retry_after: str | None) -> float | None:
     return value
 
 
+def _extract_sse_error(payload: dict[str, Any]) -> str:
+    err = payload.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("code")
+        if msg:
+            return str(msg)
+    elif isinstance(err, str) and err:
+        return err
+    msg = payload.get("message")
+    if isinstance(msg, str) and msg:
+        return msg
+    return str(payload)[:500]
+
+
+def _raise_sse_error(payload: dict[str, Any], *, prefix: str) -> None:
+    detail = _extract_sse_error(payload)
+    err_obj = payload.get("error")
+    err_code = err_obj.get("code") if isinstance(err_obj, dict) else payload.get("code")
+    combined = f"{err_code} {detail}" if err_code else detail
+    if _TOOL_RATE_LIMIT_RE.search(combined) or str(err_code).lower() in (
+        "429",
+        "rate_limit_exceeded",
+        "too_many_requests",
+        "1015",
+    ):
+        raise RateLimitError(f"{prefix}: {detail}")
+    raise UpstreamAPIError(f"{prefix}: {detail}")
+
+
+async def _consume_responses_sse(
+    resp: httpx.Response,
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Consume an xAI Responses API ``text/event-stream`` and return the final response object."""
+    event_name = ""
+    data_lines: list[str] = []
+    final_response: dict[str, Any] | None = None
+    streamed_items: list[dict[str, Any]] = []
+    streamed_text_deltas: list[str] = []
+    seen_tool_ids: set[str] = set()
+    searches_started = 0
+    output_chars = 0
+    last_reported_chars = 0
+
+    def _emit(message: str) -> None:
+        if on_progress is not None:
+            on_progress(ProgressUpdate(message=message, searches_started=searches_started))
+
+    def _dispatch(ev_name: str, raw_data: str) -> None:
+        nonlocal final_response, searches_started, output_chars, last_reported_chars
+        cleaned = raw_data.strip()
+        if not cleaned or cleaned == "[DONE]":
+            return
+        if not cleaned.startswith("{"):
+            logger.debug("Skipping non-JSON SSE data frame: %r", cleaned[:80])
+            return
+        try:
+            parsed = json.loads(cleaned)
+        except ValueError as exc:
+            raise UpstreamAPIError("xAI Responses API SSE stream emitted invalid JSON.") from exc
+        if not isinstance(parsed, dict):
+            return
+
+        ev_type = parsed.get("type") if isinstance(parsed.get("type"), str) else ev_name
+
+        if ev_type == "error":
+            _raise_sse_error(parsed, prefix="xAI Responses API stream error")
+
+        if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+            resp_obj = parsed.get("response")
+            if isinstance(resp_obj, dict):
+                if ev_type == "response.failed" and resp_obj.get("error"):
+                    _raise_sse_error(resp_obj, prefix="xAI Responses API stream failed")
+                final_response = resp_obj
+                return
+            if ev_type == "response.failed":
+                _raise_sse_error(parsed, prefix="xAI Responses API stream failed")
+            return
+
+        if ev_type in ("response.output_item.added", "response.output_item.done"):
+            item = parsed.get("item")
+            if isinstance(item, dict):
+                if ev_type == "response.output_item.done":
+                    streamed_items.append(item)
+                if item.get("type") == "custom_tool_call":
+                    raw_id = item.get("call_id") or item.get("id")
+                    tool_name = (
+                        item.get("name") if isinstance(item.get("name"), str) else "x_search"
+                    )
+                    dedup_key = (
+                        str(raw_id)
+                        if raw_id is not None
+                        else f"{ev_type}:{parsed.get('output_index', searches_started)}:{tool_name}"
+                    )
+                    if dedup_key not in seen_tool_ids and (
+                        raw_id is not None or ev_type == "response.output_item.added"
+                    ):
+                        seen_tool_ids.add(dedup_key)
+                        searches_started += 1
+                        plural = "" if searches_started == 1 else "es"
+                        _emit(f"Running {tool_name} ({searches_started} search{plural})...")
+            return
+
+        if ev_type == "response.output_text.delta":
+            delta = parsed.get("delta")
+            if isinstance(delta, str) and delta:
+                streamed_text_deltas.append(delta)
+                first_chunk = output_chars == 0
+                output_chars += len(delta)
+                if first_chunk or (output_chars - last_reported_chars) >= 400:
+                    last_reported_chars = output_chars
+                    plural = "" if searches_started == 1 else "es"
+                    _emit(
+                        f"Synthesizing answer ({searches_started} search{plural}, "
+                        f"{output_chars} chars)..."
+                    )
+
+    async for line in resp.aiter_lines():
+        if line == "":
+            if data_lines:
+                _dispatch(event_name, "\n".join(data_lines))
+                event_name = ""
+                data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event_name = line[len("event:") :].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[len("data:") :].lstrip())
+
+    if data_lines:
+        _dispatch(event_name, "\n".join(data_lines))
+
+    if final_response is None:
+        raise UpstreamAPIError(
+            "xAI Responses API SSE stream ended before a terminal response event."
+        )
+
+    # Defensive merge: if a backend's terminal response event omitted output items/text
+    # while earlier SSE events streamed them, reconstruct output so answers aren't lost.
+    if not final_response.get("output") and (streamed_items or streamed_text_deltas):
+        merged = dict(final_response)
+        reconstructed = list(streamed_items)
+        has_message = any(item.get("type") == "message" for item in reconstructed)
+        if not has_message and streamed_text_deltas:
+            reconstructed.append(
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "".join(streamed_text_deltas)}],
+                }
+            )
+        merged["output"] = reconstructed
+        return merged
+
+    return final_response
+
+
 class XAIResponsesClient:
     """Async client calling xAI's Responses API with ``x_search``."""
 
@@ -677,13 +855,21 @@ class XAIResponsesClient:
         monotonic_clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
+        if timeout_secs is not None and (not math.isfinite(timeout_secs) or timeout_secs <= 0):
+            raise ValueError("timeout_secs must be a finite number greater than zero.")
+        if rate_limit_cooldown_secs is not None and (
+            not math.isfinite(rate_limit_cooldown_secs) or rate_limit_cooldown_secs < 0
+        ):
+            raise ValueError("rate_limit_cooldown_secs must be a finite number >= 0.")
+        if not math.isfinite(internal_retry_delay_secs) or internal_retry_delay_secs < 0:
+            raise ValueError("internal_retry_delay_secs must be a finite number >= 0.")
         self.token_manager = token_manager or TokenManager(http_client=http_client)
         self._explicit_backend = backend
         self._explicit_timeout_secs = timeout_secs
         self._external_http_client = http_client
         self._explicit_max_concurrent = max_concurrent
         self._explicit_cooldown_secs = rate_limit_cooldown_secs
-        self._internal_retry_delay_secs = max(0.0, float(internal_retry_delay_secs))
+        self._internal_retry_delay_secs = float(internal_retry_delay_secs)
         self._monotonic_clock = monotonic_clock
         self._sleep_fn = sleep_fn
         self._semaphore: asyncio.Semaphore | None = None
@@ -732,7 +918,12 @@ class XAIResponsesClient:
         if until > self._cooldown_until:
             self._cooldown_until = until
 
-    async def _wait_or_fail_cooldown(self, *, waited_so_far: float = 0.0) -> float:
+    async def _wait_or_fail_cooldown(
+        self,
+        *,
+        waited_so_far: float = 0.0,
+        on_progress: ProgressCallback | None = None,
+    ) -> float:
         """Wait for an active short cooldown (re-checking if extended) or fail fast."""
         waited = waited_so_far
         while True:
@@ -741,6 +932,12 @@ class XAIResponsesClient:
                 return waited
             if waited + remaining <= _MAX_COOLDOWN_WAIT_SECS:
                 logger.info("Waiting %.1fs for xAI rate-limit cooldown to clear.", remaining)
+                if on_progress is not None:
+                    on_progress(
+                        ProgressUpdate(
+                            message=f"Waiting {math.ceil(remaining)}s for rate-limit cooldown..."
+                        )
+                    )
                 await self._sleep_fn(remaining)
                 waited += remaining
                 continue
@@ -758,6 +955,7 @@ class XAIResponsesClient:
         resolved_model: str,
         date_window: DateWindow | None = None,
         fallback_handles_by_id: dict[str, str] | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         # Measure elapsed wall time from request entry so retry budgets stay inside client caps.
         started = self._monotonic_clock()
@@ -767,15 +965,30 @@ class XAIResponsesClient:
             retry_delay: float | None = None
 
             while True:
-                cooldown_waited = await self._wait_or_fail_cooldown(waited_so_far=cooldown_waited)
-                async with self._get_semaphore():
+                cooldown_waited = await self._wait_or_fail_cooldown(
+                    waited_so_far=cooldown_waited,
+                    on_progress=on_progress,
+                )
+                sem = self._get_semaphore()
+                if sem.locked() and on_progress is not None:
+                    on_progress(ProgressUpdate(message="Queued behind concurrent xAI searches..."))
+
+                async with sem:
                     # Re-check cooldown after acquiring a slot in case a prior in-flight
                     # request tripped 429/1015 while we were queued; release slot before waiting.
                     if self._cooldown_until - self._monotonic_clock() > 0:
                         continue
 
+                    if on_progress is not None:
+                        phase = "Retrying request on xAI..." if attempt > 0 else "Querying xAI..."
+                        on_progress(ProgressUpdate(message=phase))
+
                     try:
-                        raw = await self._post_responses(payload, model=resolved_model)
+                        raw = await self._post_responses(
+                            payload,
+                            model=resolved_model,
+                            on_progress=on_progress,
+                        )
                     except RateLimitError as exc:
                         self._record_rate_limit(retry_after=exc.retry_after)
                         raise
@@ -824,6 +1037,15 @@ class XAIResponsesClient:
                     "Internal xAI x_search rate limit on attempt 1; retrying once after %.1fs.",
                     retry_delay,
                 )
+                if on_progress is not None:
+                    on_progress(
+                        ProgressUpdate(
+                            message=(
+                                f"Internal xAI 429 on attempt 1; retrying in "
+                                f"{math.ceil(retry_delay)}s..."
+                            )
+                        )
+                    )
                 await self._sleep_fn(retry_delay)
 
         raise AssertionError("Unreachable: _execute_and_parse loop exited without returning")
@@ -836,65 +1058,132 @@ class XAIResponsesClient:
         async with httpx.AsyncClient(timeout=self._resolve_timeout()) as client:
             yield client
 
-    def _build_request_target(self, *, token: str, model: str) -> tuple[str, dict[str, str]]:
+    def _build_request_target(
+        self, *, token: str, model: str, stream: bool = False
+    ) -> tuple[str, dict[str, str]]:
         backend = self._resolve_backend()
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "text/event-stream, application/json" if stream else "application/json",
         }
         if backend == "proxy":
             headers.update(grok_shell_headers(model_override=model))
             return XAI_PROXY_RESPONSES_URL, headers
         return XAI_API_RESPONSES_URL, headers
 
+    async def _send_responses_once(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout: httpx.Timeout,
+        on_progress: ProgressCallback | None,
+        retry_label: str = "",
+    ) -> tuple[int, httpx.Response, dict[str, Any] | None]:
+        """Send one POST /v1/responses (streaming SSE or JSON) with an overall deadline."""
+        overall_timeout = timeout.read
+        try:
+            async with (
+                asyncio.timeout(overall_timeout),
+                client.stream(
+                    "POST",
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                ) as resp,
+            ):
+                if resp.status_code != 200:
+                    await resp.aread()
+                    return resp.status_code, resp, None
+
+                content_type = resp.headers.get("content-type", "").lower()
+                if "text/event-stream" in content_type:
+                    body = await _consume_responses_sse(resp, on_progress=on_progress)
+                    return 200, resp, body
+
+                await resp.aread()
+                try:
+                    parsed = resp.json()
+                except ValueError as exc:
+                    raise UpstreamAPIError("xAI Responses API returned invalid JSON.") from exc
+                if not isinstance(parsed, dict):
+                    raise UpstreamAPIError(
+                        "xAI Responses API returned an unexpected non-object payload."
+                    )
+                return 200, resp, parsed
+        except TimeoutError as exc:
+            suffix = f" on {retry_label}" if retry_label else ""
+            raise UpstreamAPIError(
+                f"xAI Responses API request exceeded overall timeout of {overall_timeout}s"
+                f"{suffix} (increase X_SEARCH_MCP_HTTP_TIMEOUT_SECS if needed)"
+            ) from exc
+        except httpx.HTTPError as exc:
+            suffix = f" on {retry_label}" if retry_label else ""
+            raise UpstreamAPIError(
+                f"Failed to contact xAI Responses API{suffix}: "
+                f"{format_httpx_error(exc, include_timeout_hint=True)}"
+            ) from exc
+
     async def _post_responses(
         self,
         payload: dict[str, Any],
         *,
         model: str,
+        on_progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         token, refreshed_at = await self.token_manager.get_access_token_with_meta()
         timeout = self._resolve_timeout()
+        stream_enabled = bool(payload.get("stream"))
 
         async with self._http_client() as client:
-            url, headers = self._build_request_target(token=token, model=model)
-            try:
-                resp = await client.post(url, json=payload, headers=headers, timeout=timeout)
-            except httpx.HTTPError as exc:
-                raise UpstreamAPIError(
-                    "Failed to contact xAI Responses API: "
-                    f"{format_httpx_error(exc, include_timeout_hint=True)}"
-                ) from exc
+            url, headers = self._build_request_target(
+                token=token, model=model, stream=stream_enabled
+            )
+            status_code, resp, body = await self._send_responses_once(
+                client,
+                url=url,
+                headers=headers,
+                payload=payload,
+                timeout=timeout,
+                on_progress=on_progress,
+            )
 
-            if resp.status_code == 401:
+            if status_code == 401:
                 token, _ = await self.token_manager.force_refresh(
                     failed_token=token,
                     failed_refreshed_at=refreshed_at,
                 )
-                url, headers = self._build_request_target(token=token, model=model)
-                try:
-                    resp = await client.post(url, json=payload, headers=headers, timeout=timeout)
-                except httpx.HTTPError as exc:
-                    raise UpstreamAPIError(
-                        "Failed to contact xAI Responses API on retry: "
-                        f"{format_httpx_error(exc, include_timeout_hint=True)}"
-                    ) from exc
+                url, headers = self._build_request_target(
+                    token=token, model=model, stream=stream_enabled
+                )
+                status_code, resp, body = await self._send_responses_once(
+                    client,
+                    url=url,
+                    headers=headers,
+                    payload=payload,
+                    timeout=timeout,
+                    on_progress=on_progress,
+                    retry_label="retry",
+                )
 
-        if resp.status_code == 401:
+        if status_code == 401:
             detail = _extract_upstream_error(resp)
             raise AuthExpiredError(
                 f"xAI rejected the access token after refresh (HTTP 401: {detail}). "
                 "Run `x-search-mcp login`."
             )
 
-        if resp.status_code == 403:
+        if status_code == 403:
             detail = _extract_upstream_error(resp)
             raise EntitlementError(
                 f"xAI returned HTTP 403 (entitlement/subscription error): {detail}"
             )
 
-        if resp.status_code == 429:
+        if status_code == 429:
             detail = _extract_upstream_error(resp)
             retry_after = resp.headers.get("Retry-After")
             suffix = f" Retry-After: {retry_after}." if retry_after else ""
@@ -903,20 +1192,13 @@ class XAIResponsesClient:
                 retry_after=retry_after,
             )
 
-        if resp.status_code != 200:
+        if status_code != 200 or body is None:
             detail = _extract_upstream_error(resp)
             raise UpstreamAPIError(
-                f"xAI Responses API error (HTTP {resp.status_code}): {detail}",
-                status_code=resp.status_code,
+                f"xAI Responses API error (HTTP {status_code}): {detail}",
+                status_code=status_code,
             )
 
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise UpstreamAPIError("xAI Responses API returned invalid JSON.") from exc
-
-        if not isinstance(body, dict):
-            raise UpstreamAPIError("xAI Responses API returned an unexpected non-object payload.")
         return body
 
     async def x_search(
@@ -933,6 +1215,7 @@ class XAIResponsesClient:
         enable_video_understanding: bool = False,
         model: str | None = None,
         max_turns: int | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         """Search public X posts via xAI's Responses API ``x_search`` tool."""
         cleaned_query = validate_query(query)
@@ -970,6 +1253,7 @@ class XAIResponsesClient:
             "tools": [tool_def],
             "max_turns": resolved.max_turns,
             "store": False,
+            "stream": True,
         }
         if resolved.reasoning_effort is not None:
             payload["reasoning"] = {"effort": resolved.reasoning_effort}
@@ -978,6 +1262,7 @@ class XAIResponsesClient:
             payload,
             resolved_model=resolved.model,
             date_window=date_window,
+            on_progress=on_progress,
         )
 
     async def x_read_thread(
@@ -988,6 +1273,7 @@ class XAIResponsesClient:
         enable_image_understanding: bool = False,
         enable_video_understanding: bool = False,
         model: str | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         """Read a specific X post and its thread context (parents, quotes, key replies)."""
         post_ref = parse_post_url_or_id(post_url_or_id)
@@ -1034,6 +1320,7 @@ class XAIResponsesClient:
             "tools": [tool_def],
             "max_turns": resolved.max_turns,
             "store": False,
+            "stream": True,
         }
         if resolved.reasoning_effort is not None:
             payload["reasoning"] = {"effort": resolved.reasoning_effort}
@@ -1047,4 +1334,5 @@ class XAIResponsesClient:
             payload,
             resolved_model=resolved.model,
             fallback_handles_by_id=fallback_handles,
+            on_progress=on_progress,
         )

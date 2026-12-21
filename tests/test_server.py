@@ -97,7 +97,7 @@ class TestFastMCPHttpGatewayCompatibility:
                     payload = _parse_mcp_http_body(list_resp)
                     tools = payload["result"]["tools"]
                     names = sorted(t["name"] for t in tools)
-                    assert names == ["x_read_thread", "x_search"]
+                    assert names == ["x_read_thread", "x_search", "x_search_result"]
                     for tool in tools:
                         assert tool["annotations"]["readOnlyHint"] is True
                         # FastMCP Context injection must never leak into tool inputSchema.
@@ -499,6 +499,143 @@ class TestFastMCPHttpGatewayCompatibility:
         assert body["result"]["isError"] is True
         assert "429 / error 1015" in body["result"]["content"][0]["text"]
 
+    async def test_hybrid_sync_wait_handoff_and_x_search_result_end_to_end(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        now = int(time.time())
+        write_token_file_atomic(
+            cache,
+            TokenState(
+                access_token=make_jwt({"exp": now + 3600}),
+                refresh_token="rt_ok",
+                expires_at=now + 3600,
+            ),
+        )
+        release_stream = asyncio.Event()
+        completed_payload = sample_responses_payload()
+
+        class _SlowSSEStream(httpx.AsyncByteStream):
+            async def __aiter__(self):  # type: ignore[no-untyped-def]
+                added = {
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {
+                        "id": "tc_1",
+                        "call_id": "c_1",
+                        "type": "custom_tool_call",
+                        "name": "x_keyword_search",
+                    },
+                }
+                yield (
+                    f"event: response.output_item.added\ndata: {json.dumps(added)}\n\n"
+                ).encode()
+                await release_stream.wait()
+                done = {"type": "response.completed", "response": completed_payload}
+                yield f"event: response.completed\ndata: {json.dumps(done)}\n\n".encode()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_SlowSSEStream(),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as upstream_http:
+            tm = TokenManager(
+                cache_path=cache, refresh_token_seed=None, http_client=upstream_http
+            )
+            xai_client = XAIResponsesClient(token_manager=tm, http_client=upstream_http)
+            mcp = create_mcp_server(
+                client=xai_client,
+                progress_interval_secs=0.0,
+                sync_wait_secs=0.08,
+            )
+            app = create_http_app(mcp=mcp, bearer_token=None)
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    follow_redirects=False,
+                ) as api,
+            ):
+                # 1. Slow x_search exceeds sync_wait_secs=0.08 -> hands off job_id with SSE progress
+                r1 = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 20,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search",
+                            "arguments": {"query": "slow deep search", "depth": "deep"},
+                        },
+                    },
+                )
+                assert r1.status_code == 200
+                b1 = _parse_mcp_http_body(r1)
+                assert b1["result"]["isError"] is False
+                handoff = b1["result"].get("structuredContent") or json.loads(
+                    b1["result"]["content"][0]["text"]
+                )
+                assert handoff["status"] == "running"
+                job_id = handoff["job_id"]
+                assert job_id.startswith("xs_")
+                assert handoff["searches_started"] == 1
+                assert "x_keyword_search" in handoff["progress"]
+
+                # 2. Release upstream stream and retrieve completed result via x_search_result
+                release_stream.set()
+                r2 = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 21,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search_result",
+                            "arguments": {"job_id": job_id, "wait_secs": 2.0},
+                        },
+                    },
+                )
+                assert r2.status_code == 200
+                b2 = _parse_mcp_http_body(r2)
+                assert b2["result"]["isError"] is False
+                final = b2["result"].get("structuredContent") or json.loads(
+                    b2["result"]["content"][0]["text"]
+                )
+                assert final["model"] == "grok-4.3"
+                assert len(final["citations"]) == 4
+
+                # 3. Unknown job_id surfaces cleanly as MCP ToolError over HTTP 200
+                r3 = await api.post(
+                    "/mcp",
+                    headers={"Accept": MCP_ACCEPT},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 22,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "x_search_result",
+                            "arguments": {"job_id": "xs_does_not_exist"},
+                        },
+                    },
+                )
+                assert r3.status_code == 200
+                b3 = _parse_mcp_http_body(r3)
+                assert b3["result"]["isError"] is True
+                assert "Unknown or expired" in b3["result"]["content"][0]["text"]
+
+    def test_create_mcp_server_rejects_non_finite_intervals(self) -> None:
+        with pytest.raises(ValueError, match="progress_interval_secs"):
+            create_mcp_server(progress_interval_secs=float("nan"))
+        with pytest.raises(ValueError, match="sync_wait_secs"):
+            create_mcp_server(sync_wait_secs=float("inf"))
+
 
 class TestStdioSmoke:
     def test_stdio_initialize_and_tools_list_smoke(self, tmp_path: Path) -> None:
@@ -548,7 +685,7 @@ class TestStdioSmoke:
 
             assert list_resp["id"] == 2
             tool_names = sorted(t["name"] for t in list_resp["result"]["tools"])
-            assert tool_names == ["x_read_thread", "x_search"]
+            assert tool_names == ["x_read_thread", "x_search", "x_search_result"]
         finally:
             proc.terminate()
             try:

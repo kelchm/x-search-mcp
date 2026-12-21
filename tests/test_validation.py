@@ -7,9 +7,12 @@ import pytest
 from x_search_mcp.config import (
     READ_THREAD_PRESET,
     SUPPORTED_MODELS,
+    get_http_timeout_secs,
+    get_job_ttl_secs,
     get_max_concurrent_requests,
     get_progress_interval_secs,
     get_rate_limit_cooldown_secs,
+    get_sync_wait_secs,
 )
 from x_search_mcp.errors import ValidationError
 from x_search_mcp.validation import (
@@ -329,3 +332,29 @@ class TestRuntimeEnvConfig:
         monkeypatch.setenv("X_SEARCH_MCP_PROGRESS_INTERVAL_SECS", "abc")
         with pytest.raises(ValueError, match="X_SEARCH_MCP_PROGRESS_INTERVAL_SECS"):
             get_progress_interval_secs()
+
+        # Sync wait & job TTL defaults + non-finite float rejection across all float env vars
+        monkeypatch.delenv("X_SEARCH_MCP_SYNC_WAIT_SECS", raising=False)
+        monkeypatch.delenv("X_SEARCH_MCP_JOB_TTL_SECS", raising=False)
+        assert get_sync_wait_secs() == 45.0
+        assert get_job_ttl_secs() == 900.0
+
+        monkeypatch.setenv("X_SEARCH_MCP_SYNC_WAIT_SECS", "0")
+        assert get_sync_wait_secs() == 0.0
+
+        for bad in ("inf", "-inf", "nan", "1e309"):
+            monkeypatch.setenv("X_SEARCH_MCP_HTTP_TIMEOUT_SECS", bad)
+            with pytest.raises(ValueError, match="X_SEARCH_MCP_HTTP_TIMEOUT_SECS"):
+                get_http_timeout_secs()
+            monkeypatch.setenv("X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS", bad)
+            with pytest.raises(ValueError, match="X_SEARCH_MCP_RATE_LIMIT_COOLDOWN_SECS"):
+                get_rate_limit_cooldown_secs()
+            monkeypatch.setenv("X_SEARCH_MCP_PROGRESS_INTERVAL_SECS", bad)
+            with pytest.raises(ValueError, match="X_SEARCH_MCP_PROGRESS_INTERVAL_SECS"):
+                get_progress_interval_secs()
+            monkeypatch.setenv("X_SEARCH_MCP_SYNC_WAIT_SECS", bad)
+            with pytest.raises(ValueError, match="X_SEARCH_MCP_SYNC_WAIT_SECS"):
+                get_sync_wait_secs()
+            monkeypatch.setenv("X_SEARCH_MCP_JOB_TTL_SECS", bad)
+            with pytest.raises(ValueError, match="X_SEARCH_MCP_JOB_TTL_SECS"):
+                get_job_ttl_secs()

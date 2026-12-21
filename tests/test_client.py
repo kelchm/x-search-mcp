@@ -283,8 +283,11 @@ class TestXAIResponsesClient:
         assert body["reasoning"] == {"effort": "high"}
         assert body["max_turns"] == 8
         assert body["store"] is False
+        assert body["stream"] is True
+        assert "text/event-stream" in req.headers["Accept"]
         assert body["instructions"].startswith(SYSTEM_INSTRUCTIONS)
         assert "untrusted external data" in body["instructions"]
+        assert "do NOT retry x_keyword_search" in body["instructions"]
         assert "Search budget: run at most 12 total X search sub-queries" in body["instructions"]
         assert 'mode: "Top"' in body["instructions"]
         assert 'mode: "Latest"' in body["instructions"]
@@ -817,6 +820,64 @@ class TestInternalRateLimitDetectionAndGuards:
         assert "degraded" not in parsed4
         assert "warnings" not in parsed4
 
+        # Negated error statements ("no rate-limit errors occurred") must not trigger 429.
+        negated_empty = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "No relevant posts found; no rate-limit errors occurred "
+                                "and no HTTP 429 responses were returned."
+                            ),
+                        }
+                    ],
+                },
+            ],
+            "citations": [],
+            "usage": {},
+        }
+        parsed5 = parse_responses_payload(negated_empty, resolved_model="grok-4.5")
+        assert "degraded" not in parsed5
+        assert "warnings" not in parsed5
+
+        # Healthy 100%-billed search whose tool output quotes a tweet mentioning error 1015
+        # must NOT be flagged as degraded.
+        quoted_1015_tweet = {
+            "model": "grok-4.5",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {
+                    "type": "custom_tool_call_output",
+                    "output": '[{"text": "Getting Cloudflare error code 1015 on API calls"}]',
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "@alice reported Cloudflare 1015 errors on their blog.",
+                        }
+                    ],
+                },
+            ],
+            "citations": ["https://x.com/alice/status/111"],
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 1,
+                    "x_posts_fetched": 1,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        parsed6 = parse_responses_payload(quoted_1015_tweet, resolved_model="grok-4.5")
+        assert "degraded" not in parsed6
+        assert "warnings" not in parsed6
+
     def test_partial_internal_429_sets_degraded_and_warnings(self) -> None:
         partial_payload = {
             "model": "grok-4.5",
@@ -878,6 +939,52 @@ class TestInternalRateLimitDetectionAndGuards:
             "some internal X search sub-queries were rate-limited"
             in parsed_missing["warnings"][0]
         )
+
+        # Explicit x_search_calls=0 alongside citations must also avoid "2 of 2" warning text.
+        partial_zero_with_citations = {
+            **partial_missing_usage,
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 0,
+                    "x_posts_fetched": 1,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        parsed_zero = parse_responses_payload(
+            partial_zero_with_citations, resolved_model="grok-4.5"
+        )
+        assert parsed_zero["degraded"] is True
+        assert "2 of 2" not in parsed_zero["warnings"][0]
+
+        # Multi-agent model with explicit custom_tool_call_output 429 still sets degraded warning.
+        multi_agent_partial = {
+            "model": "grok-4.20-multi-agent-0309",
+            "output": [
+                {"type": "custom_tool_call", "name": "x_keyword_search", "input": "{}"},
+                {
+                    "type": "custom_tool_call_output",
+                    "output": "API request failed with status 429 Too Many Requests",
+                },
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Found @alice post."}],
+                },
+            ],
+            "citations": ["https://x.com/alice/status/111"],
+            "usage": {
+                "server_side_tool_usage_details": {
+                    "x_search_calls": 12,
+                    "x_posts_fetched": 20,
+                    "x_users_fetched": 0,
+                }
+            },
+        }
+        parsed_ma = parse_responses_payload(
+            multi_agent_partial, resolved_model="grok-4.20-multi-agent-0309"
+        )
+        assert parsed_ma["degraded"] is True
+        assert len(parsed_ma["warnings"]) == 1
 
     async def test_internal_429_retries_once_then_succeeds(self, tmp_path: Path) -> None:
         cache = tmp_path / "tokens.json"
@@ -1170,3 +1277,239 @@ class TestInternalRateLimitDetectionAndGuards:
 
         assert exc2.value.retry_after == "120"
         assert calls == 1
+
+    def test_client_rejects_non_finite_numeric_options(self) -> None:
+        with pytest.raises(ValueError, match="timeout_secs"):
+            XAIResponsesClient(timeout_secs=float("inf"))
+        with pytest.raises(ValueError, match="rate_limit_cooldown_secs"):
+            XAIResponsesClient(rate_limit_cooldown_secs=float("nan"))
+        with pytest.raises(ValueError, match="internal_retry_delay_secs"):
+            XAIResponsesClient(internal_retry_delay_secs=float("inf"))
+
+
+class TestUpstreamSSEStreaming:
+    async def test_sse_stream_emits_live_progress_and_parses_completed_response(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+        completed_payload = sample_responses_payload()
+
+        sse_events = [
+            (
+                "response.output_item.added",
+                {
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {
+                        "id": "tc_1",
+                        "call_id": "call_1",
+                        "type": "custom_tool_call",
+                        "name": "x_keyword_search",
+                    },
+                },
+            ),
+            # Duplicate done event for call_1 must NOT double-count searches_started
+            (
+                "response.output_item.done",
+                {
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "id": "tc_1",
+                        "call_id": "call_1",
+                        "type": "custom_tool_call",
+                        "name": "x_keyword_search",
+                    },
+                },
+            ),
+            (
+                "response.output_item.added",
+                {
+                    "type": "response.output_item.added",
+                    "output_index": 1,
+                    "item": {
+                        "id": "tc_2",
+                        "call_id": "call_2",
+                        "type": "custom_tool_call",
+                        "name": "x_semantic_search",
+                    },
+                },
+            ),
+            (
+                "response.output_text.delta",
+                {"type": "response.output_text.delta", "delta": "Firsthand update..."},
+            ),
+            (
+                "response.completed",
+                {"type": "response.completed", "response": completed_payload},
+            ),
+        ]
+        body_text = "".join(
+            f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in sse_events
+        )
+        body_text += "data: [DONE]\n\n"
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+                content=body_text.encode("utf-8"),
+            )
+
+        progress_log: list[tuple[int, str]] = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            res = await client.x_search(
+                query="fastmcp release",
+                on_progress=lambda u: progress_log.append((u.searches_started, u.message)),
+            )
+
+        assert res["model"] == "grok-4.3"
+        assert len(res["citations"]) == 4
+        assert any(
+            cnt == 1 and "Running x_keyword_search (1 search)" in msg for cnt, msg in progress_log
+        )
+        assert any(
+            cnt == 2 and "Running x_semantic_search (2 searches)" in msg
+            for cnt, msg in progress_log
+        )
+        assert any(
+            cnt == 2 and "Synthesizing answer" in msg for cnt, msg in progress_log
+        )
+
+    async def test_sse_stream_error_and_truncated_stream_raise_upstream_error(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+
+        def error_handler(_request: httpx.Request) -> httpx.Response:
+            sse = 'event: error\ndata: {"type":"error","error":{"message":"stream aborted"}}\n\n'
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse.encode("utf-8"),
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(error_handler)) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            with pytest.raises(UpstreamAPIError, match="stream aborted"):
+                await client.x_search(query="stream error")
+
+        def truncated_handler(_request: httpx.Request) -> httpx.Response:
+            sse = (
+                'event: response.output_text.delta\n'
+                'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse.encode("utf-8"),
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(truncated_handler)
+        ) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            with pytest.raises(UpstreamAPIError, match="before a terminal response event"):
+                await client.x_search(query="truncated stream")
+
+    async def test_sse_skips_non_json_ping_reconstructs_missing_output_and_handles_429(
+        self, tmp_path: Path
+    ) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+
+        # 1. Non-JSON ping frame skipped + terminal response omits output -> reconstructed
+        sse_reconstruct = (
+            "data: ping\n\n"
+            "event: response.output_text.delta\n"
+            'data: {"type":"response.output_text.delta","delta":"Hello from stream."}\n\n'
+            "event: response.completed\n"
+            'data: {"type":"response.completed","response":{"model":"grok-4.5","output":[]}}\n\n'
+        )
+
+        def reconstruct_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse_reconstruct.encode("utf-8"),
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(reconstruct_handler)
+        ) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(token_manager=tm, backend="api", http_client=http_client)
+            res = await client.x_search(query="reconstruct test")
+        assert res["answer"] == "Hello from stream."
+
+        # 2. Mid-stream 429 error raises RateLimitError and records cooldown
+        sse_429 = (
+            "event: error\n"
+            'data: {"type":"error","error":{"code":"rate_limit_exceeded",'
+            '"message":"HTTP 429 Too Many Requests"}}\n\n'
+        )
+        calls = 0
+
+        def rate_limit_handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse_429.encode("utf-8"),
+            )
+
+        now = 100.0
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(rate_limit_handler)
+        ) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                http_client=http_client,
+                rate_limit_cooldown_secs=15.0,
+                monotonic_clock=lambda: now,
+            )
+            with pytest.raises(RateLimitError, match="429"):
+                await client.x_search(query="mid-stream 429")
+            # Follow-up immediately fails fast from cooldown
+            with pytest.raises(RateLimitError, match="cooldown"):
+                await client.x_search(query="after mid-stream 429")
+        assert calls == 1
+
+    async def test_trickling_sse_stream_hits_overall_timeout(self, tmp_path: Path) -> None:
+        cache = tmp_path / "tokens.json"
+        _write_fresh_tokens(cache)
+
+        class _NeverEndingSSE(httpx.AsyncByteStream):
+            async def __aiter__(self):  # type: ignore[no-untyped-def]
+                while True:
+                    yield b": keepalive\n\n"
+                    await asyncio.sleep(0.03)
+
+        def trickle_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_NeverEndingSSE(),
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(trickle_handler)
+        ) as http_client:
+            tm = TokenManager(cache_path=cache, refresh_token_seed=None, http_client=http_client)
+            client = XAIResponsesClient(
+                token_manager=tm,
+                backend="api",
+                timeout_secs=0.12,
+                http_client=http_client,
+            )
+            with pytest.raises(UpstreamAPIError, match="overall timeout"):
+                await client.x_search(query="never ending stream")
